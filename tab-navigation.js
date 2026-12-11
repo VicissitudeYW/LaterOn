@@ -23,14 +23,29 @@
     return matches.find((tab) => tab.active) || matches[0] || null;
   }
 
-  async function activate(tab) {
+  async function startReading(targets) {
+    const valid = targets.filter(({ tabId }) => Number.isInteger(tabId) && tabId >= 0);
+    if (!valid.length) return;
+    try { await chrome.runtime.sendMessage({ type: "START_READING_POSITION", targets: valid }); }
+    catch {}
+  }
+
+  async function open(options, itemId) {
+    const tab = await chrome.tabs.create(options);
+    startReading([{ tabId: tab?.id, itemId }]);
+    return tab;
+  }
+
+  async function activate(tab, itemId) {
     if (!tab?.id) return false;
-    await chrome.tabs.update(tab.id, { active: true }).catch(() => null);
+    try { await chrome.tabs.update(tab.id, { active: true }); }
+    catch { return false; }
     if (tab.windowId != null && typeof chrome.windows?.update === "function") {
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => null);
     }
+    if (itemId) startReading([{ tabId: tab.id, itemId }]);
     return true;
   }
 
-  globalThis.LaterOnTabs = { comparable, findOpen, activate };
+  globalThis.LaterOnTabs = { comparable, findOpen, open, activate, startReading };
 })();

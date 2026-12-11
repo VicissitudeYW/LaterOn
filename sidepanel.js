@@ -468,10 +468,13 @@ function withTimeout(promise, ms, fallback) {
 }
 
 async function loadCurrentPage() {
+  if (document.hidden) return;
   const generation = ++loadGeneration;
   resetCurrentPage();
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const scope = sidePanelWindowId != null ? { windowId: sidePanelWindowId } : { currentWindow: true };
+    const [tab] = await chrome.tabs.query({ active: true, ...scope });
+    if (document.hidden || generation !== loadGeneration) return;
     if (!tab?.id) throw new Error(tr("noCurrentPage"));
     if (!/^https?:/i.test(tab.url || "")) {
       const scheme = String(tab.url || "").split(":", 1)[0].toLowerCase();
@@ -508,9 +511,20 @@ function applyCurrentPage(result, generation, options) {
   if (currentItem.image) setCurrentThumb(currentItem.image);
 }
 
-chrome.tabs.onActivated.addListener(() => loadCurrentPage());
+chrome.tabs.onActivated.addListener(({ windowId }) => {
+  windowIdReady.then((panelWindowId) => {
+    if (!document.hidden && panelWindowId === windowId) loadCurrentPage();
+  });
+});
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.status === "complete" || changeInfo.url)) loadCurrentPage();
+  if (tab.active && !document.hidden && (changeInfo.status === "complete" || changeInfo.url)) {
+    windowIdReady.then((panelWindowId) => {
+      if (!document.hidden && panelWindowId === tab.windowId) loadCurrentPage();
+    });
+  }
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) loadCurrentPage();
 });
 
 function resetCurrentPage() {
@@ -935,7 +949,7 @@ async function openItemInNewTab(item) {
   if (!target) { status.textContent = tr("invalidItemUrl"); return; }
   try {
     // 和浏览器原生 ⌘/Ctrl + 点击一致：在当前窗口后台新建标签，不打断侧栏里的浏览。
-    await chrome.tabs.create({ url: target, active: false });
+    await LaterOnTabs.open({ url: target, active: false }, item.id);
   } catch {
     status.textContent = tr("invalidItemUrl");
   }
@@ -1446,9 +1460,8 @@ async function openItem(item) {
   // 记下「正在读这篇」——全屏界面据此高亮并滚动定位，两个视图保持一致。
   chrome.storage.local.set({ [CURRENT_ITEM_KEY]: item.id });
   const openTab = await globalThis.LaterOnTabs.findOpen(target);
-  if (openTab) {
+  if (await LaterOnTabs.activate(openTab, item.id)) {
     if (autoMarkRead && item.status === "unread") await updateItem(item.id, { status: "reading" });
-    await globalThis.LaterOnTabs.activate(openTab);
     // 如果命中的页面在另一个窗口，也让 LaterOn 侧栏跟到那个窗口。
     if (openTab.windowId != null && typeof chrome.sidePanel?.open === "function") {
       await chrome.sidePanel.open({ windowId: openTab.windowId }).catch(() => null);
@@ -1458,7 +1471,7 @@ async function openItem(item) {
   // 侧栏依附在用户正在浏览的网页旁边，普通点击不能把那个网页覆盖掉。
   // 没有可复用页面时，在当前窗口创建一个新的前台标签页。
   try {
-    await chrome.tabs.create({ url: target, active: true });
+    await LaterOnTabs.open({ url: target, active: true }, item.id);
   } catch {
     status.textContent = tr("invalidItemUrl");
     return;

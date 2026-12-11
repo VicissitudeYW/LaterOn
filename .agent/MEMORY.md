@@ -6,7 +6,7 @@
 - [x] 4. 统一侧栏与收藏库的搜索、排序和无结果提示。
 - [x] 5. 按完整筛选结果全选，避免异步渲染漏选。
 - [x] 6. 补齐项目图板和菜单的键盘导航、焦点恢复及筛选状态。
-- [ ] 7. 优化闲置开销：按需注入与事件处理，移除无关唤醒和扫描，验证千条规模。（当前锁定）
+- [x] 7. 优化闲置开销：按需注入与事件处理，移除无关唤醒和扫描，验证千条规模。
 
 # 历史决策与踩坑索引（L1 指针，格式：`[日期] 主题 -> commit <短哈希> | 文件:行`）
 
@@ -18,6 +18,7 @@
 - [2026-12-11] 共享搜索排序及空态 -> commit bd742cf | collection-view.js
 - [2026-12-11] 完整结果全选及批量目标快照 -> commit fec7159 | library.js
 - [2026-12-11] 图板、菜单键盘导航及焦点恢复 -> commit 84d64ae | menu-ui.js
+- [2026-12-12] 闲置与规模性能按需化 -> commit 22567e4 | reading-position-background.js
 
 - [2026-11-25] 接入 agent-coding：项目规则 + 任务记忆 -> commit 285c362 | AGENTS.md
 - [2026-11-25] Bug：分组视图卡片显示所属分组（不再恒显"等待整理"）-> commit 87fb393（隔离分支）／主干 f00e375 | library.js
@@ -33,6 +34,7 @@
 - **2026-12-11 列表体验切片**：收藏库与侧栏共用四字段搜索、四种排序和空态分类，支持清除筛选并回焦搜索。20 组规则（含 144 组合）、91 项双页面 DOM 模拟、5 个既有脚本及干净上下文复核通过；项目和归档搜索旧边界保留，未做真实 Chrome 验收。
 - **2026-12-11 全选切片**：选择与批量操作使用完整筛选结果，切换条件取交集，图板过渡作废迟到补画；移动选择器也固定打开时的目标。15 组 VM 与 61 项 held-idle DOM 模拟通过（含 100/1000 条首批 48 张即全选）；既有 select-mode 仅回收站新文案断言不同，其余及 card-order 通过，未做真实 Chrome 验收。
 - **2026-12-11 键盘可达性切片**：图板改原生按钮，项目/条目菜单支持 ContextMenu/Shift+F10、方向键环绕、Home/End 与 Escape/Tab 回焦；修正图板重绘、创建项目和弹窗关闭后的焦点丢失。62 项 a11y jsdom、菜单 9 规则、board-view/card-menu/filter-sync/sidepanel-link-actions/dialog 回归以及 manifest/脚本/语法/diff 检查通过；原生 Tab/屏幕阅读器/拖拽真实 Chrome 验收未做。
+- **2026-12-12 闲置与规模性能切片**：阅读跟踪改为显式入口按需启动，后台不再常驻监听页面或轮询/扫描；维护使用单次 alarm，设置诊断按需刷新，图板分组与批量 CSS 缓存复用结果。1.65 秒 loading 注入仍能单次注入并确认 INIT；百标签公平性、闲置恢复和 1000/5000 条合成样本检查通过，manifest、19 个根 JS 语法及 diff 检查通过。普通浏览器地址栏、历史、书签和原生修饰键打开不启动跟踪；未做真实 Chrome CPU/RAM/Service Worker idle 验收，四个调度 worker 不代表 Chrome API 在途并发最多四个。
 
 - **MV3 结构**：`manifest.json` 用 Manifest V3；`background.js` = service worker、`sidepanel.html` = side panel、`settings.html` = options。
 - **语言**：默认 `zh_CN`，含 `_locales/zh_CN` 与 `_locales/en`。

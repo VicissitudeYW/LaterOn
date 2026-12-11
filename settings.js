@@ -117,9 +117,7 @@ async function init() {
     else window.location.href = url;
   });
 
-  // 快捷键自检：实时刷新「最近一次触发」，方便判断按键有没有到达扩展。
-  await renderDiag();
-  setInterval(() => { renderDiag().catch(() => {}); }, 2000);
+  watchDiagnostics();
 
   // 返回：回到全屏收藏墙。
   // 优先走「真正的后退」——从收藏墙切过来的话，退回上一步就是刚才那面墙（滚动位置也保留）。
@@ -367,17 +365,54 @@ const TITLE_SOURCE_KEYS = {
   none: "titleNone"
 };
 
-function relativeTime(timestamp) {
-  if (!timestamp) return "";
-  const diff = Date.now() - timestamp;
-  if (diff < 60000) return t("justNow");
-  if (diff < 3600000) return t("minutesAgo", { n: Math.floor(diff / 60000) });
-  if (diff < 86400000) return t("hoursAgo", { n: Math.floor(diff / 3600000) });
-  return new Date(timestamp).toLocaleString(isEn() ? "en-US" : "zh-CN");
+function diagnosticTime(timestamp) {
+  return timestamp ? new Date(timestamp).toLocaleString(isEn() ? "en-US" : "zh-CN") : "";
 }
 
-async function renderDiag() {
-  const stored = await chrome.storage.local.get(["laterOnDiag", "laterOnPanelDiag", "laterOnLocateDiag"]);
+function watchDiagnostics() {
+  const details = document.querySelector(".settings-diagnostics");
+  if (!details) return;
+  const keys = ["laterOnDiag", "laterOnPanelDiag", "laterOnLocateDiag"];
+  const isVisible = () => details.open && !document.hidden;
+  let timer = null;
+  let generation = 0;
+  let reading = false;
+
+  function scheduleRefresh() {
+    if (timer !== null || reading || !isVisible()) return;
+    timer = window.setTimeout(async () => {
+      timer = null;
+      if (!isVisible()) return;
+      const current = generation;
+      reading = true;
+      try {
+        const stored = await chrome.storage.local.get(keys);
+        if (current === generation && isVisible()) renderDiag(stored);
+      } catch {} finally {
+        reading = false;
+        if (current !== generation) scheduleRefresh();
+      }
+    }, 80);
+  }
+
+  function refresh() {
+    generation += 1;
+    if (isVisible()) scheduleRefresh();
+    else {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  details.addEventListener("toggle", refresh);
+  document.addEventListener("visibilitychange", refresh);
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && isVisible() && keys.some((key) => Object.hasOwn(changes, key))) refresh();
+  });
+  scheduleRefresh();
+}
+
+function renderDiag(stored) {
   const diag = stored.laterOnDiag || {};
 
   // 侧栏打开速度：分段耗时慢在哪一步，看这一行就知道（排查「打开慢」用）。
@@ -398,7 +433,7 @@ async function renderDiag() {
         ["other", "segOther"]
       ].filter(([key]) => (panel[key] ?? 0) > 0);
       const parts = [
-        relativeTime(panel.at),
+        diagnosticTime(panel.at),
         t("totalSeconds", { n: (panel.total / 1000).toFixed(1) }),
         // 给个判断，免得看到数字不知道算快还是算慢。
         panel.total <= 1000 ? t("speedOk") : panel.total <= 2000 ? t("speedSlowish") : t("speedSlow"),
@@ -423,7 +458,7 @@ async function renderDiag() {
     if (!loc?.at) {
       locateEl.textContent = t("locateNever");
     } else {
-      const parts = [relativeTime(loc.at)];
+      const parts = [diagnosticTime(loc.at)];
       if (loc.found === false) {
         parts.push(t("locateNotFound"));
       } else {
@@ -439,7 +474,7 @@ async function renderDiag() {
   const shortcutEl = document.querySelector("#diagShortcut");
   if (shortcutEl) {
     shortcutEl.textContent = diag.lastCommandAt
-      ? t("shortcutLine", { time: relativeTime(diag.lastCommandAt), cmd: COMMAND_KEYS[diag.lastCommand] ? t(COMMAND_KEYS[diag.lastCommand]) : diag.lastCommand })
+      ? t("shortcutLine", { time: diagnosticTime(diag.lastCommandAt), cmd: COMMAND_KEYS[diag.lastCommand] ? t(COMMAND_KEYS[diag.lastCommand]) : diag.lastCommand })
       : t("neverTriggered");
   }
 
@@ -451,7 +486,7 @@ async function renderDiag() {
     } else {
       const triggerLabel = TRIGGER_KEYS[diag.lastTrigger] ? t(TRIGGER_KEYS[diag.lastTrigger]) : (diag.lastTrigger || t("triggerShortcut"));
       const parts = [
-        relativeTime(at),
+        diagnosticTime(at),
         t("fromTrigger", { trigger: triggerLabel }),
         t("addedCount", { n: diag.lastAdded ?? 0 }),
         t("duplicateCount", { n: diag.lastDuplicated ?? 0 })
@@ -468,7 +503,7 @@ async function renderDiag() {
   if (errorRow && errorEl) {
     const hasError = !!diag.lastError;
     errorRow.hidden = !hasError;
-    if (hasError) errorEl.textContent = t("errorLine", { time: relativeTime(diag.lastErrorAt), msg: diag.lastError });
+    if (hasError) errorEl.textContent = t("errorLine", { time: diagnosticTime(diag.lastErrorAt), msg: diag.lastError });
   }
 
   const stageEl = document.querySelector("#diagStage");
@@ -476,7 +511,7 @@ async function renderDiag() {
     if (!diag.lastStage) {
       stageEl.textContent = t("neverRan");
     } else {
-      const parts = [t("stageLine", { stage: diag.lastStage, time: relativeTime(diag.lastStageAt || diag.lastRunAt) })];
+    const parts = [t("stageLine", { stage: diag.lastStage, time: diagnosticTime(diag.lastStageAt || diag.lastRunAt) })];
       if (diag.lastProgress) parts.push(t("progressLabel", { p: diag.lastProgress }));
       if (diag.lastTabCount != null) parts.push(t("tabCount", { n: diag.lastTabCount }));
       stageEl.textContent = parts.join(" · ");
@@ -492,7 +527,7 @@ async function renderDiag() {
       const titleLabel = TITLE_SOURCE_KEYS[diag.lastTitleFrom] ? t(TITLE_SOURCE_KEYS[diag.lastTitleFrom]) : (diag.lastTitleFrom || t("unknown"));
       const coverLabel = COVER_SOURCE_KEYS[diag.lastCoverFrom] ? t(COVER_SOURCE_KEYS[diag.lastCoverFrom]) : (diag.lastCoverFrom || t("unknown"));
       const extra = diag.lastCoverTitle ? (isEn() ? ` (${diag.lastCoverTitle})` : `（${diag.lastCoverTitle}）`) : "";
-      coverEl.textContent = [relativeTime(diag.lastCoverAt), t("coverLine", { title: titleLabel, cover: coverLabel }) + extra].join(" · ");
+      coverEl.textContent = [diagnosticTime(diag.lastCoverAt), t("coverLine", { title: titleLabel, cover: coverLabel }) + extra].join(" · ");
     }
   }
 }

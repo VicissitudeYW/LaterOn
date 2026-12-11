@@ -26,6 +26,8 @@ const COVERS_KEY = "laterOnCovers";
 const PIN_FILL_PATH = "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z";
 let items = [];
 let projects = [];
+let groupedItemsSource;
+let groupedItems;
 let filter = DEFAULT_FILTER;
 let query = "";
 let sort = "newest";
@@ -107,8 +109,21 @@ const tr = (key, vars) => {
   return String(fallback[key] || key).replace(/\{(\w+)\}/g, (_, k) => vars?.[k] ?? `{${k}}`);
 };
 
-function itemIsArchived(item) {
-  return projects.some((project) => project.id === item.projectId && project.archived);
+function itemsByProject() {
+  if (items !== groupedItemsSource) {
+    groupedItemsSource = items;
+    groupedItems = new Map();
+    for (const item of items) {
+      const projectId = item.projectId || "";
+      if (!groupedItems.has(projectId)) groupedItems.set(projectId, []);
+      groupedItems.get(projectId).push(item);
+    }
+  }
+  return groupedItems;
+}
+
+function archivedProjectIds() {
+  return new Set(projects.filter((project) => project.archived).map((project) => project.id));
 }
 
 function syncDocumentTitle() {
@@ -926,31 +941,26 @@ function matchesReadFilter(item) {
 // 那些收藏在「全部项目」的卡片视图里照样看得到，只是不再单独成一类。
 // 顶部「未读 / 已读」筛选照样生效——只影响每组里算进来的篇数和封面。
 function boardGroups() {
-  const groups = projects.filter((project) => !!project.archived === (activeProject === "archive")).map((project) => ({
-    id: project.id,
-    name: project.name,
-    note: project.note || "",
-    cover: project.cover || "",
-    // 用户在图板设置里自己挑的封面组合（收藏 id，按顺序，最多 3 个）。
-    pick: Array.isArray(project.coverPick) ? project.coverPick : [],
-    items: items.filter((item) => item.projectId === project.id && matchesReadFilter(item)),
-    // 这个项目里的全部收藏（不管筛选）。只给「自己挑的封面」用：
-    // 那是用户明确指定的门面，不该因为切一下未读/已读就换一张脸。
-    own: items.filter((item) => item.projectId === project.id)
-  }));
-  // 按存下来的图板顺序排（拖过就有顺序，没拖过就是项目的创建顺序）。
-  const byId = new Map(groups.map((group) => [group.id, group]));
-  const ordered = [];
-  for (const id of boardOrderIds()) {
-    const group = byId.get(id);
-    if (group) ordered.push(group);
-  }
-  for (const group of groups) if (!ordered.includes(group)) ordered.push(group);
+  const projectItems = itemsByProject();
+  const archive = activeProject === "archive";
   // 真正的空项目也要显示：这里叫“全部项目”，而且用户刚从末尾加号创建的项目
   // 返回首页后必须找得到。只有“本来有内容、但当前阅读筛选下一篇都不剩”的项目才隐藏。
   // 注意：搜索时根本不会走到这里——有搜索词时视图直接切到卡片列表（见 isBoardView），
   // 因为搜索要找的是「文章」，按类目名去筛图板是另一回事。
-  return ordered.filter((group) => activeProject === "archive" || group.items.length > 0 || group.own.length === 0);
+  return projects.filter((project) => !!project.archived === archive).flatMap((project) => {
+    const own = projectItems.get(project.id) || [];
+    const filtered = own.filter(matchesReadFilter);
+    if (!archive && !filtered.length && own.length) return [];
+    return [{
+      id: project.id,
+      name: project.name,
+      note: project.note || "",
+      cover: project.cover || "",
+      pick: Array.isArray(project.coverPick) ? project.coverPick : [],
+      items: filtered,
+      own
+    }];
+  });
 }
 
 function renderBoards() {
@@ -964,9 +974,6 @@ function renderBoards() {
   const groups = boardGroups();
   const total = groups.reduce((sum, group) => sum + group.items.length, 0);
   const unfinished = groups.reduce((sum, group) => sum + group.items.filter((item) => item.status !== "done").length, 0);
-  // 没归到项目里的收藏不占图板，但得让人知道还有这么多没归位，
-  // 否则顶上的篇数和卡片视图对不上，会以为收藏丢了。
-  const loose = items.filter((item) => !item.projectId && matchesReadFilter(item)).length;
   // 「全部项目」是项目总览，不把未归类收藏伪装成一个项目统计；
   // 待整理数量只在左侧待整理入口显示。
   countText.textContent = tr("boardCount", { groups: groups.length, total, unfinished });
@@ -980,7 +987,11 @@ function renderBoards() {
   if (activeProject !== "archive") boardGrid.append(createProjectBoard());
   if (focusProject || focusCreate) (boardGrid.querySelector(focusCreate ? ".board-create" : `.board-card[data-project="${cssEscape(focusProject)}"] ${focusEdit ? ".board-edit" : ".board-open"}`) || searchInput).focus({ preventScroll: true });
 
-  const scopeCount = items.filter((item) => itemIsArchived(item) === (activeProject === "archive") && item.projectId).length;
+  let scopeCount = 0;
+  const archived = archivedProjectIds();
+  for (const [projectId, projectItems] of itemsByProject()) {
+    if (projectId && archived.has(projectId) === (activeProject === "archive")) scopeCount += projectItems.length;
+  }
   LaterOnCollection.renderEmpty(empty, { total: items.length, scopeCount, count: groups.length, query, filter, board: true }, tr);
 }
 
@@ -1579,13 +1590,11 @@ async function toggleProjectPin(id) {
 
 function renderProjects() {
   syncDocumentTitle();
-  const counts = new Map();
-  let unfiled = 0;
-  for (const item of items) {
-    if (item.projectId) counts.set(item.projectId, (counts.get(item.projectId) || 0) + 1);
-    else unfiled += 1;
-  }
-  document.querySelector("#allCount").textContent = items.filter((item) => !itemIsArchived(item)).length;
+  const projectItems = itemsByProject();
+  const unfiled = projectItems.get("")?.length || 0;
+  let archivedCount = 0;
+  for (const projectId of archivedProjectIds()) archivedCount += projectItems.get(projectId)?.length || 0;
+  document.querySelector("#allCount").textContent = items.length - archivedCount;
   document.querySelector("#openArchive")?.classList.toggle("active", activeProject === "archive");
   document.querySelector("#unfiledCount").textContent = unfiled;
   syncProjectsVisibility();
@@ -1626,7 +1635,7 @@ function renderProjects() {
     button.dataset.project = project.id;
     // 每行左侧不是文件夹图标，而是该项目的缩略图（和选项目浮层里的一样）：
     // 项目自带封面就用封面，否则取项目里某篇的封面，都没有就用名字首字做占位色块。
-    const thumb = projectThumb(project.name, projectCoverFor(project.id));
+    const thumb = projectThumb(project.name, projectCoverFor(project.id, project));
     // 置顶的项目在缩略图右下角挂一枚图钉：一眼能看出「它不是因为名字排第一，是钉住的」。
     if (project.pinned) thumb.append(pinBadge());
     button.append(thumb);
@@ -1659,7 +1668,7 @@ function renderProjects() {
 
     const count = document.createElement("strong");
     count.className = "nav-count";   // 和顶部两个入口同一个小圆标样式
-    count.textContent = counts.get(project.id) || 0;
+    count.textContent = projectItems.get(project.id)?.length || 0;
     button.append(count);
 
     button.addEventListener("click", () => { if (project.id !== renamingId) selectProject(project.id); });
@@ -1880,10 +1889,9 @@ function endFolderDrag() {
 // 项目封面：优先项目自己上传的封面（data URL），其次用户在「编辑项目」里挑的
 // 封面组合里的第一张，否则取该项目里某篇的封面。
 // 侧栏项目行和卡片上的「所属项目」浮层共用这一个，两处的缩略图才永远一致。
-function projectCoverFor(projectId) {
-  const project = projects.find((entry) => entry.id === projectId);
+function projectCoverFor(projectId, project = projects.find((entry) => entry.id === projectId)) {
   if (project?.cover) return project.cover;
-  const inProject = items.filter((entry) => (entry.projectId || "") === projectId);
+  const inProject = itemsByProject().get(projectId) || [];
   // resolveImage 兼容三种来源：本地上传的封面（local://<id> 指针）、旧的 data: 内联、远程 URL。
   // 挑过的就按挑的顺序找第一张能用的——和图板上「第 1 张占大格」保持一致。
   for (const id of (Array.isArray(project?.coverPick) ? project.coverPick : [])) {
@@ -2108,7 +2116,7 @@ function openItemMenu(itemId, x, y, opener = document.activeElement) {
 async function openItemInNewTab(item) {
   const target = safeTarget(item.url);
   if (!target) { showToast(tr("invalidUrlShort")); return; }
-  await chrome.tabs.create({ url: target, active: false, openerTabId: libraryTabId || undefined });
+  await LaterOnTabs.open({ url: target, active: false, openerTabId: libraryTabId || undefined }, item.id);
 }
 
 // 菜单贴边时自动往回收，保证整块完整可见（项目菜单和收藏菜单共用）。
@@ -2185,7 +2193,7 @@ document.addEventListener("scroll", closeFolderMenu, true);
 // 先在这个窗口打开侧栏（侧栏不会随页面跳转消失），再把收藏库自己这个标签页导航到原文。
 // 想在新标签页里打开原文、让收藏库留着不动？按住 ⌘（Mac）/ Ctrl 再点即可。
 async function openItem(event, item) {
-  if (event.metaKey || event.ctrlKey) return;   // 修饰键 = 保留浏览器的默认行为
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
 
   const target = safeTarget(item.url);
@@ -2200,8 +2208,9 @@ async function openItem(event, item) {
   if (!(await openSidePanel(destinationWindowId))) {
     // 侧栏打不开（极少数情况）：至少别让这次点击落空。
     showToast(tr("sidePanelFallback"));
-    if (openTab) await globalThis.LaterOnTabs.activate(openTab);
-    else await chrome.tabs.create({ url: target, openerTabId: libraryTabId || undefined });
+    if (!(await LaterOnTabs.activate(openTab, item.id))) {
+      await LaterOnTabs.open({ url: target, openerTabId: libraryTabId || undefined }, item.id);
+    }
     return;
   }
 
@@ -2209,12 +2218,18 @@ async function openItem(event, item) {
   await waitForSidePanelReady(destinationWindowId);
   if (autoMarkRead && item.status === "unread") await updateItem(item.id, { status: "reading" });
   // 同一网页已经开着时直接回到它；不牺牲当前收藏库标签，也不制造重复页面。
-  if (openTab) {
-    await globalThis.LaterOnTabs.activate(openTab);
-    return;
+  if (await LaterOnTabs.activate(openTab, item.id)) return;
+  if (libraryTabId) {
+    const response = await chrome.runtime.sendMessage({ type: "NAVIGATE_READING_TAB", tabId: libraryTabId, itemId: item.id }).catch(() => null);
+    if (response?.ok) return;
+    const tab = await chrome.tabs.getCurrent().catch(() => null);
+    if (tab?.id === libraryTabId && !tab.pendingUrl) {
+      const destination = await chrome.tabs.update(libraryTabId, { url: target });
+      LaterOnTabs.startReading([{ tabId: destination?.id, itemId: item.id }]);
+    }
+  } else {
+    await LaterOnTabs.open({ url: target }, item.id);
   }
-  if (libraryTabId) await chrome.tabs.update(libraryTabId, { url: target });
-  else await chrome.tabs.create({ url: target });
 }
 
 // 只放行 http/https，避免收藏里混进 javascript: 之类的地址。
@@ -2290,16 +2305,11 @@ async function updateItem(id, patch) {
 // 复用 picker-ui.js 的 openFolderPicker（和网页收藏时选「收藏到哪个项目」是同一个窗口），
 // 只是这里不弹整屏遮罩，而是贴着按钮出现；选中后直接改这篇的 projectId。
 function projectPickerFolders() {
-  const counts = new Map();
-  let unfiled = 0;
-  for (const entry of items) {
-    if (entry.projectId) counts.set(entry.projectId, (counts.get(entry.projectId) || 0) + 1);
-    else unfiled += 1;
-  }
+  const projectItems = itemsByProject();
   // 每行左侧的封面缩略图用 projectCoverFor —— 和侧栏项目行是同一份逻辑，两处永远一致。
   return [
-    { id: "", name: tr("inbox"), count: unfiled, cover: projectCoverFor("") },
-    ...projects.filter((project) => !project.archived).map((project) => ({ id: project.id, name: project.name, count: counts.get(project.id) || 0, cover: projectCoverFor(project.id) }))
+    { id: "", name: tr("inbox"), count: projectItems.get("")?.length || 0, cover: projectCoverFor("") },
+    ...projects.filter((project) => !project.archived).map((project) => ({ id: project.id, name: project.name, count: projectItems.get(project.id)?.length || 0, cover: projectCoverFor(project.id, project) }))
   ];
 }
 
@@ -2466,8 +2476,8 @@ function selectedItemsInViewOrder() {
 
 async function bulkOpenInNewWindow() {
   if (!selectedIds.size) return;
-  const selected = selectedItemsInViewOrder();
-  const targets = selected.map((item) => safeTarget(item.url)).filter(Boolean);
+  const selected = selectedItemsInViewOrder().map((item) => ({ id: item.id, url: safeTarget(item.url) })).filter((item) => item.url);
+  const targets = selected.map((item) => item.url);
   if (!targets.length) { showToast(tr("noValidPages")); return; }
 
   showToast(tr("openingNewWindow", { n: targets.length }));
@@ -2476,6 +2486,11 @@ async function bulkOpenInNewWindow() {
     if (created?.id == null) throw new Error("No window was created");
     finishBulk();
     showToast(tr("openedNewWindow", { n: targets.length }));
+    const tabs = created.tabs?.length ? created.tabs : await chrome.tabs.query({ windowId: created.id }).catch(() => []);
+    LaterOnTabs.startReading(tabs.flatMap((tab) => {
+      const item = selected[tab.index];
+      return item ? [{ tabId: tab.id, itemId: item.id }] : [];
+    }));
   } catch {
     showToast(tr("newWindowOpenFailed"));
   }
