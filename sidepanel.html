@@ -102,6 +102,7 @@
     <script src="onboarding.js" defer></script>
     <script src="url-utils.js" defer></script>
     <script src="tab-navigation.js" defer></script>
+    <script src="collection-view.js" defer></script>
     <script src="sidepanel.js" defer></script>
   </head>
   <body class="booting">
@@ -235,6 +236,7 @@
         <img class="empty-icon" src="icon128.png" alt="" />
         <h2 data-i18n="sideEmptyTitle">还没有添加的网页</h2>
         <p data-i18n="sideEmptyHint">添加当前网页后，它会出现在这里。</p>
+        <button id="clearFilters" class="empty-reset" type="button" data-i18n="clearFilters" hidden>清除筛选</button>
       </section>
       <section id="items" class="items" aria-live="polite"></section>
       </div>

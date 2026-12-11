@@ -404,6 +404,12 @@ searchInput.addEventListener("input", () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { query = searchInput.value.trim().toLowerCase(); render(); }, 120);
 });
+document.querySelector("#clearFilters").addEventListener("click", () => {
+  clearSearch();
+  setFilter("all");
+  render();
+  searchInput.focus();
+});
 
 // 点左上角的 LaterOn 标识 = 回「全屏首页」。
 // 首页 = 这一页刚打开时的那一屏：全部项目（图板总览）+ 筛选回到「未读」+ 没有搜索词 + 滚到顶。
@@ -845,30 +851,7 @@ function orderScope() {
 // 这个范围里所有收藏的「当前顺序」：先按存下来的自定义顺序，
 // 没排过的新收藏（比如刚存的）接在后面，新的在前。
 function scopeOrder(scopedItems) {
-  const saved = Array.isArray(orders[orderScope()]) ? orders[orderScope()] : [];
-  const known = saved.filter((id) => scopedItems.some((item) => item.id === id));
-  const rest = scopedItems
-    .filter((item) => !known.includes(item.id))
-    .sort((a, b) => b.savedAt - a.savedAt)
-    .map((item) => item.id);
-  return [...known, ...rest];
-}
-
-// 排序规则：仍是「最新收藏 / 最早收藏 / 按来源」时照旧；
-// 选了「自定义顺序」就按用户拖出来的先后排（没排过的按收藏时间倒序排在末尾附近）。
-function customOrderComparator(scopedItems) {
-  if (sort !== "custom") {
-    return (a, b) => sort === "oldest" ? a.savedAt - b.savedAt
-      : sort === "source" ? a.source.localeCompare(b.source)
-      : b.savedAt - a.savedAt;
-  }
-  const rank = new Map(scopeOrder(scopedItems).map((id, index) => [id, index]));
-  return (a, b) => {
-    const ra = rank.has(a.id) ? rank.get(a.id) : Number.MAX_SAFE_INTEGER;
-    const rb = rank.has(b.id) ? rank.get(b.id) : Number.MAX_SAFE_INTEGER;
-    if (ra !== rb) return ra - rb;
-    return b.savedAt - a.savedAt;
-  };
+  return LaterOnCollection.orderedIds(scopedItems, orders[orderScope()]);
 }
 
 function render() {
@@ -882,23 +865,10 @@ function render() {
 
 function renderCardsView() {
   boardGrid.replaceChildren();
-  // 搜索是全局的：搜索框里有字时一律在「全部收藏」里找，不受当前所在项目限制。
-  // （以前是在当前项目的范围里找，人在某个项目里搜一个明明存在的标题会一无所获，
-  //   还以为这篇收藏丢了。）「未读 / 已读」那一档仍然生效——它是用户自己拨过去的开关，
-  // 不该被搜索悄悄改掉；没结果时的提示里也说了可以切它。
-  const scopedItems = items.filter((item) => {
-    if (activeProject === "archive") return itemIsArchived(item);
-    if (itemIsArchived(item) && activeProject !== item.projectId) return false;
-    return !!query || activeProject === "all" || (activeProject === "unfiled" ? !item.projectId : item.projectId === activeProject);
+  const { scopedItems, visible } = LaterOnCollection.select(items, {
+    activeProject, query, filter, sort, orders,
+    archivedIds: new Set(projects.filter((project) => project.archived).map((project) => project.id))
   });
-  let visible = scopedItems.filter((item) => {
-    // 「未读」= 还没读完（未读 + 在读）；「已读」= 手动标完成的那批。
-    // 这样点开文章（自动进「在读」）不会让它从「未读」里消失——没读完就还算没读。
-    const matchesFilter = filter === "all" || (filter === "done" ? item.status === "done" : item.status !== "done");
-    const haystack = `${item.title} ${item.description} ${item.source} ${item.url}`.toLowerCase();
-    return matchesFilter && (!query || haystack.includes(query));
-  });
-  visible.sort(customOrderComparator(scopedItems));
   // 计数要说清是「在哪找的」：搜索时报命中数，并写明是在全部收藏里找的
   // ——否则人在某个项目里会以为顶上那个数字还是这个项目的。
   countText.textContent = query
@@ -915,14 +885,7 @@ function renderCardsView() {
   // 同步「正在读」高亮（不丢滚动：只增删/重排发生变化的卡片）。
   applyCurrentHighlight();
 
-  empty.hidden = visible.length > 0;
-  if (!visible.length && items.length) {
-    empty.querySelector("h2").textContent = tr("noMatches");
-    empty.querySelector("p").textContent = tr("noMatchesHint");
-  } else if (!items.length) {
-    empty.querySelector("h2").textContent = tr("quiet");
-    empty.querySelector("p").textContent = tr("quietHint");
-  }
+  LaterOnCollection.renderEmpty(empty, { total: items.length, scopeCount: scopedItems.length, count: visible.length, query, filter }, tr);
 }
 
 // ── 图板视图 ──────────────────────────────────────────────
@@ -949,7 +912,7 @@ function syncViewUI() {
 
 // 顶部「未读 / 已读」筛选（filter 是模块级变量，两个视图共用）
 function matchesReadFilter(item) {
-  return filter === "all" || (filter === "done" ? item.status === "done" : item.status !== "done");
+  return LaterOnCollection.matchesReadFilter(item, filter);
 }
 
 // 类目分组：一个项目一块图板。
@@ -1003,14 +966,8 @@ function renderBoards() {
   for (const group of groups) boardGrid.append(createBoardCard(group));
   if (activeProject !== "archive") boardGrid.append(createProjectBoard());
 
-  empty.hidden = groups.length > 0;
-  if (!groups.length && items.length) {
-    empty.querySelector("h2").textContent = tr("noBoard");
-    empty.querySelector("p").textContent = tr("noBoardHint");
-  } else if (!items.length) {
-    empty.querySelector("h2").textContent = tr("quiet");
-    empty.querySelector("p").textContent = tr("quietHint");
-  }
+  const scopeCount = items.filter((item) => itemIsArchived(item) === (activeProject === "archive") && item.projectId).length;
+  LaterOnCollection.renderEmpty(empty, { total: items.length, scopeCount, count: groups.length, query, filter, board: true }, tr);
 }
 
 function createProjectBoard() {

@@ -48,7 +48,7 @@ let filter = DEFAULT_FILTER;
 let query = "";
 let activeProject = "unfiled";
 let autoMarkRead = true;   // 点开文章是否自动标记为「在读」（与设置页同步）
-let sortMode = "newest";   // 全屏那边的排序方式（只有 custom 会影响这里的先后顺序）
+let sortMode = "newest";
 let orders = {};           // 用户拖出来的自定义顺序（与全屏共享：{ 范围: [收藏 id] }）
 let covers = {};           // 用户上传的封面：{ 收藏 id: dataURL }（与 COVERS_KEY 对应）
 let loadGeneration = 0;
@@ -630,6 +630,15 @@ document.querySelector("#searchInput").addEventListener("input", (event) => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { query = event.target.value.trim().toLowerCase(); render(); }, 120);
 });
+document.querySelector("#clearFilters").addEventListener("click", () => {
+  clearTimeout(searchTimer);
+  query = "";
+  const input = document.querySelector("#searchInput");
+  input.value = "";
+  setFilter("all");
+  render();
+  input.focus();
+});
 
 // 事件委托：整页只挂一个监听器，避免给每张卡片单独绑监听。
 list.addEventListener("click", (event) => {
@@ -950,29 +959,9 @@ function hideBootPlaceholder() {
 function render() {
   // 只要画得出东西（秒开缓存也好、真数据也好），骨架屏就完成使命了。
   hideBootPlaceholder();
-  const visible = items.filter((item) => {
-    // 搜索是全局的（和全屏页同一个规矩）：搜索框里有字时一律在「全部收藏」里找，
-    // 不受上面那排项目筛选影响——否则在某个项目里搜一个明明存在的标题会一无所获，
-    // 还以为是收藏丢了。「未读 / 已读」那一档仍然生效，它是用户自己拨过去的开关。
-    if (archivedProjectIds.has(item.projectId)) return false;
-    const matchesProject = !!query
-      || activeProject === "all"
-      || (activeProject === "unfiled" ? !item.projectId : item.projectId === activeProject);
-    // 「未读」= 还没读完（未读 + 在读）；「已读」= 手动标完成的那批。
-    const matchesFilter = filter === "all" || (filter === "done" ? item.status === "done" : item.status !== "done");
-    const text = `${item.title} ${item.description} ${item.source}`.toLowerCase();
-    return matchesProject && matchesFilter && (!query || text.includes(query));
+  const { scopedItems, visible } = LaterOnCollection.select(items, {
+    activeProject, archivedIds: archivedProjectIds, query, filter, sort: sortMode, orders
   });
-  // 全屏那边选了「自定义顺序」并拖过卡片 —— 侧栏用同一份顺序，两边看到的先后一致。
-  if (sortMode === "custom") {
-    const rank = new Map((orders[activeProject || "all"] || []).map((id, index) => [id, index]));
-    visible.sort((a, b) => {
-      const ra = rank.has(a.id) ? rank.get(a.id) : Number.MAX_SAFE_INTEGER;
-      const rb = rank.has(b.id) ? rank.get(b.id) : Number.MAX_SAFE_INTEGER;
-      if (ra !== rb) return ra - rb;
-      return (b.savedAt || 0) - (a.savedAt || 0);
-    });
-  }
   const token = ++renderToken;
   renderComplete = false;   // 这一轮还没画完，先别拿半张列表的坐标去做定位
   document.querySelector("#itemCount").textContent = tr("cardCount", { n: visible.length });
@@ -982,7 +971,7 @@ function render() {
   for (const [id, article] of itemMap) {
     if (!visibleIds.has(id)) { article.remove(); itemMap.delete(id); }
   }
-  empty.hidden = visible.length > 0;
+  LaterOnCollection.renderEmpty(empty, { total: items.length, scopeCount: scopedItems.length, count: visible.length, query, filter }, tr);
   // 第一批同步画出来（保证「立刻有东西看」），其余交给空闲时段续画。
   renderSlice(visible, 0, token);
   // 每次画完存一份快照进 localStorage，下次打开侧栏先拿它秒开第一屏。

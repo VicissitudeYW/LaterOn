@@ -217,6 +217,7 @@ body.booting #appBody { display:none; }
 .empty>img { display:block; width:26px; height:26px; margin:auto; padding:11px; border-radius:15px; background:var(--btn-soft); }
 .empty h2 { margin:14px 0 5px; color:var(--ink); font-size:15px; }
 .empty p { margin:0; font-size:10px; }
+.empty-reset { margin-top:14px; padding:7px 12px; border:1px solid var(--line); border-radius:9px; background:var(--btn-soft); color:var(--ink); font:inherit; cursor:pointer; }
 @media (max-width:330px) { .save-label { display:none; } .open-item { grid-template-columns:78px minmax(0,1fr); } .thumb { width:78px; min-height:88px; } }
 
 /* 拖宽侧边栏后，自动切换为完整界面的纵向卡片。 */
