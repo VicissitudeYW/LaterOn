@@ -526,7 +526,12 @@
   function show(config, done) {
     build();
     current = config;
-    settle = done;
+    const opener = document.activeElement;
+    settle = (value) => {
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+      else document.querySelector("#searchInput")?.focus({ preventScroll: true });
+      done(value);
+    };
 
     host.dataset.tone = config.tone === "danger" ? "danger" : "default";
     renderFields(config.fields);

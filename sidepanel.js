@@ -77,6 +77,7 @@ const nextFrame = (fn) => (typeof requestAnimationFrame === "function" ? request
 const nowMs = () => (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now());
 let searchTimer = null;
 let itemContextMenu = null;
+let itemMenuController = null;
 // 侧栏卡片拖拽：只在拖动开始时记录一次布局，过程中用 transform 预览位置，
 // 不反复挪 DOM，避免卡片在鼠标下方来回跳动。
 let cardDrag = null;
@@ -103,6 +104,7 @@ function normalizeFilter(value) {
 function syncFilterButtons() {
   document.querySelectorAll(".filters .filter").forEach((button) => {
     button.classList.toggle("active", button.dataset.filter === filter);
+    button.setAttribute("aria-pressed", String(button.dataset.filter === filter));
   });
 }
 // 切换筛选：本地先生效，再写进共享存储，让全屏界面跟着切。
@@ -861,15 +863,23 @@ list.addEventListener("contextmenu", (event) => {
   // “选中文字 / 单独图片”的菜单，避免出现复制图片、查询文字等无关动作。
   event.preventDefault();
   event.stopPropagation();
-  showItemContextMenu(item, event.clientX, event.clientY);
+  showItemContextMenu(item, event.clientX, event.clientY, link);
+});
+list.addEventListener("keydown", (event) => {
+  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  const article = event.target.closest(".item");
+  const item = items.find((entry) => entry.id === article?.dataset.id);
+  if (!item) return;
+  event.preventDefault();
+  const rect = event.target.getBoundingClientRect();
+  showItemContextMenu(item, rect.right, rect.bottom, event.target);
 });
 
-function closeItemContextMenu() {
-  itemContextMenu?.remove();
-  itemContextMenu = null;
+function closeItemContextMenu(restoreFocus = false) {
+  itemMenuController?.close(restoreFocus === true);
 }
 
-function showItemContextMenu(item, x, y) {
+function showItemContextMenu(item, x, y, opener = document.activeElement) {
   closeItemContextMenu();
   const menu = document.createElement("div");
   menu.className = "folder-menu";
@@ -881,6 +891,10 @@ function showItemContextMenu(item, x, y) {
   );
   document.body.append(menu);
   itemContextMenu = menu;
+  itemMenuController = LaterOnMenu.manage(menu, {
+    resolveOpener: () => opener?.isConnected ? opener : itemMap.get(item.id)?.querySelector(".open-item") || document.querySelector("#searchInput"),
+    onClose: () => { itemContextMenu = null; itemMenuController = null; }
+  });
 
   const margin = 8;
   const rect = menu.getBoundingClientRect();
@@ -889,7 +903,6 @@ function showItemContextMenu(item, x, y) {
   menu.style.left = `${Math.min(Math.max(margin, x - width), Math.max(margin, window.innerWidth - width - margin))}px`;
   menu.style.top = `${Math.min(Math.max(margin, y), Math.max(margin, window.innerHeight - height - margin))}px`;
   requestAnimationFrame(() => menu.classList.add("is-open"));
-  menu.querySelector("button")?.focus({ preventScroll: true });
 }
 
 function sidepanelMenuItem(label, icon, onPick, danger = false) {
@@ -911,7 +924,7 @@ function sidepanelMenuItem(label, icon, onPick, danger = false) {
   text.textContent = label;
   button.append(svg, text);
   button.addEventListener("click", () => {
-    closeItemContextMenu();
+    closeItemContextMenu(true);
     onPick();
   });
   return button;
@@ -932,7 +945,7 @@ document.addEventListener("pointerdown", (event) => {
   if (itemContextMenu && !itemContextMenu.contains(event.target)) closeItemContextMenu();
 }, true);
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeItemContextMenu();
+  if (event.key === "Escape") closeItemContextMenu(true);
 });
 document.addEventListener("scroll", closeItemContextMenu, true);
 window.addEventListener("blur", closeItemContextMenu);
@@ -1130,6 +1143,7 @@ function renderProjectFilters() {
     else unfiled += 1;
   }
   const container = document.querySelector("#projectFilters");
+  const focusedProject = document.activeElement?.closest(".project-filter")?.dataset.project;
   container.replaceChildren();
   // 侧栏只保留「等待整理 + 具体项目」：它陪伴当前阅读范围，不承担全库总览。
   // 「等待整理」和普通项目走完全相同的点击、存储与跨视图同步逻辑。
@@ -1140,6 +1154,7 @@ function renderProjectFilters() {
   choices.forEach((choice) => {
     const button = document.createElement("button");
     button.className = `project-filter${activeProject === choice.id ? " active" : ""}`;
+    button.dataset.project = choice.id;
     const name = document.createElement("span");
     name.className = "project-name";
     name.textContent = choice.name;
@@ -1154,6 +1169,7 @@ function renderProjectFilters() {
     });
     container.append(button);
   });
+  if (focusedProject) [...container.children].find((button) => button.dataset.project === focusedProject)?.focus({ preventScroll: true });
   // 等本轮布局完成，只移动横向项目栏，保留正在阅读的网页滚动位置。
   nextFrame(ensureActiveProjectVisible);
 }

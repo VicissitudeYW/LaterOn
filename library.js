@@ -61,6 +61,7 @@ let renamingId = null;        // 正在改名的项目 id（null = 当前没有�
 let renameDraft = "";         // 改名输入框里的内容，重渲染时不会丢
 let renameFocusPending = false;
 let folderMenu = null;        // 项目的「更多 / 右键」菜单
+let folderMenuController = null;
 let folderDragId = null;      // 正在拖拽排序的项目 id（null = 当前没在拖）
 let currentItemId = null;     // 当前正在读的文章 id（来自 CURRENT_ITEM_KEY，两个视图共享）
 // 从侧栏展开全屏时，等目标卡片真正分批渲染出来后再滚过去；普通打开首页不定位。
@@ -225,6 +226,7 @@ function clearSearch() {
 function syncFilterButtons() {
   document.querySelectorAll(".nav-item").forEach((button) => {
     button.classList.toggle("active", button.dataset.filter === filter);
+    button.setAttribute("aria-pressed", String(button.dataset.filter === filter));
   });
 }
 // 切换筛选：先本地生效，再写进共享存储，让另一个视图跟着切。
@@ -364,13 +366,14 @@ document.querySelector("#openSettings")?.addEventListener("click", async (event)
   else chrome.tabs.create({ url });
 });
 
-async function createProject(nameValue) {
+async function createProject(nameValue, focusProject = false) {
   const name = String(nameValue || "").trim();
   if (!name) return;
   // 同名就不重复建，直接跳到那个项目。
   const existing = projects.find((project) => project.name === name);
   if (existing) {
     selectProject(existing.id);
+    if (focusProject) (grid.querySelector(".title-link") || searchInput).focus({ preventScroll: true });
     showToast(tr("projectExists", { name }));
     return;
   }
@@ -384,17 +387,18 @@ async function createProject(nameValue) {
     return;
   }
   selectProject(project.id);
+  if (focusProject) (grid.querySelector(".title-link") || searchInput).focus({ preventScroll: true });
   showToast(tr("projectCreated", { name }));
 }
 
-async function promptCreateProject() {
+async function promptCreateProject(focusProject = false) {
   const result = await LaterOnDialog.prompt({
     title: tr("newProject"),
     message: tr("newProjectHint"),
     fields: [{ name: "name", label: tr("projectNameLabel"), placeholder: tr("projectNamePlaceholder"), maxLength: 28 }],
     confirmText: tr("create")
   });
-  if (result?.ok) await createProject(result.values?.name);
+  if (result?.ok) await createProject(result.values?.name, focusProject);
 }
 
 document.querySelectorAll(".nav-item").forEach((button) => {
@@ -482,7 +486,7 @@ grid.addEventListener("contextmenu", (event) => {
   if (!item) return;
   // 不拦掉默认行为的话，浏览器会把自己的原生菜单叠在我们那个上面。
   event.preventDefault();
-  openItemMenu(item.id, event.clientX, event.clientY);
+  openItemMenu(item.id, event.clientX, event.clientY, card.querySelector(".title-link"));
 });
 
 // ── 卡片上的「所属项目」：点一下弹出选项目浮层（和网页收藏时同一个窗口）────
@@ -533,7 +537,7 @@ function enableReorder({ container, selector, idAttr, commit, dragImageHotspotX 
     // 拖拽是另一种明确操作：离开多选状态，避免拖动后仍保留旧的勾选。
     if (selectMode) setSelectMode(false);
     // 从按钮 / 下拉上按下的是想点它，不是想拖整块（图板上那个改简介的铅笔就是）。
-    if (event.target.closest("button, select")) { event.preventDefault(); return; }
+    if (event.target.closest("button, select") && !event.target.closest(".board-open")) { event.preventDefault(); return; }
     const id = el.dataset[idAttr];
     if (!id) return;
     drag = { container, selector, idAttr, id, layout: null, slot: null };
@@ -823,7 +827,7 @@ async function saveSortSetting() {
 }
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (folderMenu) { closeFolderMenu(); return; }
+    if (folderMenu) { closeFolderMenu(true); return; }
     if (renamingId) { stopRename(); return; }
     if (selectMode) setSelectMode(false);
     return;
@@ -967,9 +971,14 @@ function renderBoards() {
   // 待整理数量只在左侧待整理入口显示。
   countText.textContent = tr("boardCount", { groups: groups.length, total, unfinished });
 
+  const focusedBoard = document.activeElement?.closest(".board-card");
+  const focusProject = focusedBoard?.dataset.project;
+  const focusEdit = document.activeElement?.classList.contains("board-edit");
+  const focusCreate = document.activeElement?.classList.contains("board-create");
   boardGrid.replaceChildren();
   for (const group of groups) boardGrid.append(createBoardCard(group));
   if (activeProject !== "archive") boardGrid.append(createProjectBoard());
+  if (focusProject || focusCreate) (boardGrid.querySelector(focusCreate ? ".board-create" : `.board-card[data-project="${cssEscape(focusProject)}"] ${focusEdit ? ".board-edit" : ".board-open"}`) || searchInput).focus({ preventScroll: true });
 
   const scopeCount = items.filter((item) => itemIsArchived(item) === (activeProject === "archive") && item.projectId).length;
   LaterOnCollection.renderEmpty(empty, { total: items.length, scopeCount, count: groups.length, query, filter, board: true }, tr);
@@ -989,7 +998,7 @@ function createProjectBoard() {
   const label = document.createElement("strong");
   label.textContent = tr("newProject");
   button.append(plus, label);
-  button.addEventListener("click", () => { promptCreateProject().catch(() => showToast(tr("createProjectFailed"))); });
+  button.addEventListener("click", (event) => { promptCreateProject(event.detail === 0).catch(() => showToast(tr("createProjectFailed"))); });
   return button;
 }
 
@@ -998,6 +1007,7 @@ function createBoardCard(group) {
   const card = fragment.querySelector(".board-card");
   const cover = fragment.querySelector(".board-cover");
   card.dataset.project = group.id;
+  fragment.querySelector(".board-open").setAttribute("aria-label", tr("openProject", { name: group.name }));
   // 整块图板可拖：拖它就能换这个类目在图板墙上的位置（和拖卡片同一套逻辑）。
   // 右上角那个改简介的铅笔是按钮，按下时不会触发拖拽。
   card.draggable = activeProject !== "archive";
@@ -1009,7 +1019,7 @@ function createBoardCard(group) {
     const picked = boardCoverItems(group);
     if (!picked.length) {
       // 这个类目还一篇收藏都没有：留一块空的封面板（只有底色，不放图标）。
-      const cell = document.createElement("div");
+      const cell = document.createElement("span");
       cell.className = "board-cell";
       cover.append(cell);
     } else {
@@ -1048,7 +1058,7 @@ function boardCoverItems(group) {
 }
 
 function createBoardCell(item) {
-  const cell = document.createElement("div");
+  const cell = document.createElement("span");
   cell.className = "board-cell";
   const src = resolveImage(item);
   if (!src) return cell;
@@ -1069,7 +1079,7 @@ function createBoardCell(item) {
 
 // 给一个现成的图片地址（比如用户在「编辑项目」里上传的自定义封面）造一块封面单元。
 function createBoardCellFromSrc(src) {
-  const cell = document.createElement("div");
+  const cell = document.createElement("span");
   cell.className = "board-cell";
   if (!src) return cell;
   const img = document.createElement("img");
@@ -1121,6 +1131,23 @@ boardGrid.addEventListener("click", (event) => {
   const projectId = card.dataset.project;
   if (event.target.closest(".board-edit")) { editBoard(projectId); return; }
   selectProject(projectId);   // 进这个类目看卡片列表
+  if (event.detail === 0) (grid.querySelector(".title-link") || searchInput).focus({ preventScroll: true });
+});
+boardGrid.addEventListener("keydown", (event) => {
+  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  const card = event.target.closest(".board-card");
+  if (!card) return;
+  event.preventDefault();
+  const rect = event.target.getBoundingClientRect();
+  openFolderMenu(card.dataset.project, rect.right, rect.bottom, event.target);
+});
+grid.addEventListener("keydown", (event) => {
+  if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+  const card = event.target.closest(".card");
+  if (!card) return;
+  event.preventDefault();
+  const rect = event.target.getBoundingClientRect();
+  openItemMenu(card.dataset.id, rect.right, rect.bottom, event.target);
 });
 
 // 图板上右键 = 和侧栏里一样的项目菜单（重命名 / 编辑简介 / 删除）。
@@ -1128,7 +1155,7 @@ boardGrid.addEventListener("contextmenu", (event) => {
   const card = event.target.closest(".board-card");
   if (!card || card.dataset.project === "unfiled") return;
   event.preventDefault();
-  openFolderMenu(card.dataset.project, event.clientX, event.clientY);
+  openFolderMenu(card.dataset.project, event.clientX, event.clientY, card.querySelector(".board-open"));
 });
 
 async function editBoard(projectId) {
@@ -1577,6 +1604,8 @@ function renderProjects() {
   const projectList = document.querySelector("#projectList");
   // 正在改名时，重建列表会打断输入；先记下焦点是否在改名输入框上，重建后再还回去。
   const hadRenameFocus = !!document.activeElement?.classList?.contains("project-rename");
+  const focusedProject = document.activeElement?.closest(".project-row")?.dataset.id;
+  const focusedMore = document.activeElement?.classList.contains("project-more");
   projectList.replaceChildren();
   const pinCount = projects.filter((project) => project.pinned).length;
   const divider = document.createElement("div");
@@ -1641,7 +1670,7 @@ function renderProjects() {
     });
     button.addEventListener("contextmenu", (event) => {
       event.preventDefault();
-      openFolderMenu(project.id, event.clientX, event.clientY);
+      openFolderMenu(project.id, event.clientX, event.clientY, button);
     });
 
     const more = document.createElement("button");
@@ -1653,7 +1682,7 @@ function renderProjects() {
     more.addEventListener("click", (event) => {
       event.stopPropagation();
       const rect = more.getBoundingClientRect();
-      openFolderMenu(project.id, rect.right, rect.bottom + 6);
+      openFolderMenu(project.id, rect.right, rect.bottom + 6, more);
     });
 
     row.append(button, more);
@@ -1676,6 +1705,8 @@ function renderProjects() {
     renameInput.focus();
     const end = renameInput.value.length;
     renameInput.setSelectionRange(selectAll ? 0 : end, end);
+  } else if (focusedProject) {
+    (projectList.querySelector(`.project-row[data-id="${cssEscape(focusedProject)}"] ${focusedMore ? ".project-more" : ".project-nav"}`) || searchInput).focus({ preventScroll: true });
   }
 
   refreshCardProjectOptions();
@@ -2002,13 +2033,14 @@ async function deleteProject(id) {
   showToast(tr(result.affected ? "projectDeletedWithItems" : "projectDeleted", { name: project.name, n: result.affected }));
 }
 
-function openFolderMenu(projectId, x, y) {
+function openFolderMenu(projectId, x, y, opener = document.activeElement) {
   closeFolderMenu();
   const project = projects.find((entry) => entry.id === projectId);
   if (!project) return;
   const menu = document.createElement("div");
   menu.className = "folder-menu";
   menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", project.name);
   const title = document.createElement("p");
   title.className = "folder-menu-title";
   title.textContent = project.name;
@@ -2026,6 +2058,13 @@ function openFolderMenu(projectId, x, y) {
   document.body.append(menu);
   positionMenu(menu, x, y);
   folderMenu = menu;
+  const fromBoard = Boolean(opener?.closest(".board-card"));
+  folderMenuController = LaterOnMenu.manage(menu, {
+    resolveOpener: () => opener?.isConnected ? opener
+      : (fromBoard ? boardGrid.querySelector(`.board-card[data-project="${cssEscape(projectId)}"] ${opener?.classList.contains("board-edit") ? ".board-edit" : ".board-open"}`)
+        : document.querySelector(`.project-row[data-id="${cssEscape(projectId)}"] ${opener?.classList.contains("project-more") ? ".project-more" : ".project-nav"}`)) || searchInput,
+    onClose: () => { folderMenu = null; folderMenuController = null; }
+  });
   requestAnimationFrame(() => menu.classList.add("is-open"));
 }
 
@@ -2033,7 +2072,7 @@ function openFolderMenu(projectId, x, y) {
 // 卡片上右键 = 这一篇能做的所有事，样式和图板的「项目菜单」完全一致（同一个 .folder-menu）。
 // 这里刻意复用 folderMenu 这个变量：于是「点别处 / Esc / 滚动 / 窗口失焦自动关闭」全都白拿，
 // 不用再抄一遍关闭逻辑。
-function openItemMenu(itemId, x, y) {
+function openItemMenu(itemId, x, y, opener = document.activeElement) {
   closeFolderMenu();
   const item = items.find((entry) => entry.id === itemId);
   if (!item) return;
@@ -2059,6 +2098,10 @@ function openItemMenu(itemId, x, y) {
   document.body.append(menu);
   positionMenu(menu, x, y);
   folderMenu = menu;
+  folderMenuController = LaterOnMenu.manage(menu, {
+    resolveOpener: () => opener?.isConnected ? opener : cardMap.get(itemId)?.querySelector(".title-link") || searchInput,
+    onClose: () => { folderMenu = null; folderMenuController = null; }
+  });
   requestAnimationFrame(() => menu.classList.add("is-open"));
 }
 
@@ -2121,15 +2164,14 @@ function menuItem(label, icon, onPick, danger = false) {
   }
   item.addEventListener("click", (event) => {
     event.stopPropagation();
-    closeFolderMenu();
+    closeFolderMenu(true);
     onPick();
   });
   return item;
 }
 
-function closeFolderMenu() {
-  folderMenu?.remove();
-  folderMenu = null;
+function closeFolderMenu(restoreFocus = false) {
+  folderMenuController?.close(restoreFocus === true);
 }
 
 document.addEventListener("pointerdown", (event) => {

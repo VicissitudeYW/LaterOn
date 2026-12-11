@@ -165,15 +165,17 @@
          （一张大的 + 两张小的），下方是类目名、简介和篇数。 -->
     <template id="boardTemplate">
       <article class="board-card">
-        <div class="board-cover" data-count="0"></div>
+        <button class="board-open" type="button">
+          <span class="board-cover" data-count="0"></span>
+          <span class="board-body">
+            <span class="board-name"></span>
+            <span class="board-note"></span>
+            <span class="board-meta"></span>
+          </span>
+        </button>
         <button class="board-edit" type="button" data-i18n-title="editProjectAria" data-i18n-aria-label="editProjectAria" title="编辑类目简介" aria-label="编辑类目简介">
           <svg viewBox="0 0 24 24"><path d="M4 20h4L20 8l-4-4L4 16zM14 6l4 4"/></svg>
         </button>
-        <div class="board-body">
-          <h3 class="board-name"></h3>
-          <p class="board-note"></p>
-          <p class="board-meta"></p>
-        </div>
       </article>
     </template>
 
@@ -196,6 +198,7 @@
     <script src="url-utils.js"></script>
     <script src="tab-navigation.js"></script>
     <script src="collection-view.js"></script>
+    <script src="menu-ui.js"></script>
     <script src="library.js"></script>
   </body>
 </html>
