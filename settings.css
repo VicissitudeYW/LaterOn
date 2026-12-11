@@ -100,6 +100,8 @@ button, input, select, textarea { font-family: inherit; font-weight: inherit; }
 .switch .slider::before { content: ""; position: absolute; top: 2px; left: 2px; width: 21px; height: 21px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.25); transition: transform .2s; }
 .switch input:checked + .slider { background: var(--accent); border-color: var(--accent); }
 .switch input:checked + .slider::before { transform: translateX(19px); }
+.switch input:focus-visible + .slider { outline: 2px solid var(--accent); outline-offset: 3px; }
+.switch input:disabled + .slider { opacity: .55; }
 
 .setting-select {
   appearance: none; -webkit-appearance: none;
@@ -117,11 +119,25 @@ button, input, select, textarea { font-family: inherit; font-weight: inherit; }
   font-family: inherit; font-size: 13px; font-weight: 650; text-align: center;
 }
 .setting-number:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.setting-number:disabled { opacity: .5; cursor: not-allowed; }
 
 .setting-action { border: 1px solid var(--hairline-2); border-radius: 12px; padding: 9px 16px; background: var(--field); color: var(--ink); font-size: 13px; font-weight: 650; cursor: pointer; transition: background .15s, border-color .15s; }
 .setting-action:hover { background: var(--btn-soft); }
 .setting-action.danger { color: #df4c31; border-color: rgba(223,76,49,.3); background: var(--accent-soft); }
 .setting-action.danger:hover { background: rgba(223,76,49,.16); }
+.setting-action:disabled { opacity: .55; cursor: wait; }
 .data-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .danger-row { align-items: flex-start; }
 .danger-row .setting-label strong { color: #df4c31; }
+.settings-trash { padding: 14px 0; border-top: 1px solid var(--hairline); border-bottom: 1px solid var(--hairline); }
+.settings-trash summary { cursor: pointer; font-size: 14px; font-weight: 650; }
+.settings-trash[open] summary { margin-bottom: 12px; }
+.trash-count { margin-left: 8px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.trash-list { max-height: 360px; overflow-y: auto; }
+.trash-row { display: flex; align-items: center; gap: 16px; padding: 12px 0; }
+.trash-row + .trash-row { border-top: 1px solid var(--hairline); }
+.trash-copy { flex: 1; min-width: 0; }
+.trash-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: 13px; font-weight: 650; }
+.trash-remaining { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.trash-row .setting-action { flex: none; }
+#trashStatus:empty { display: none; }

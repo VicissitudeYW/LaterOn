@@ -9,6 +9,10 @@ const isEn = () => document.documentElement.lang === "en";
 // 用户手打的数字可能是 5 或 999，这里统一夹回合法区间再存。
 const MIN_CLEAN_DAYS = 30;
 const MAX_CLEAN_DAYS = 180;
+const TRASH_RETENTION_MS = 30 * 86400000;
+const restoringIds = new Set();
+let trashRenderGeneration = 0;
+let dataOperationPending = false;
 function clampDays(value) {
   const days = Number(value);
   if (!Number.isFinite(days)) return MIN_CLEAN_DAYS;
@@ -32,20 +36,36 @@ async function init() {
       el.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.value === value));
     }
   });
+  syncAutoCleanControls();
 
   // 开关 / 下拉：改动即保存
   document.querySelectorAll("[data-setting]").forEach((el) => {
     if (el.classList.contains("segmented")) return;
-    const handler = () => {
+    const handler = async () => {
+      const key = el.dataset.setting;
+      const previous = current[key];
+      let value;
       if (el.type === "number") {
         // 天数输入：非数字或超出 30–180 就夹回合法范围，并把框里的数改回夹过的值。
         const clamped = clampDays(el.value);
         el.value = clamped;
-        settings.set({ [el.dataset.setting]: clamped });
-        return;
+        value = clamped;
+      } else {
+        value = el.type === "checkbox" ? el.checked : el.value;
       }
-      const value = el.type === "checkbox" ? el.checked : el.value;
-      settings.set({ [el.dataset.setting]: value });
+      el.disabled = true;
+      if (key === "autoCleanEnabled") syncAutoCleanControls();
+      try {
+        await settings.set({ [key]: value });
+        current[key] = value;
+      } catch {
+        if (el.type === "checkbox") el.checked = !!previous;
+        else el.value = el.type === "number" ? clampDays(previous) : previous;
+        await LaterOnDialog.alert({ tone: "danger", title: t("operationFailed"), message: t("settingsSaveFailed") });
+      } finally {
+        el.disabled = false;
+        syncAutoCleanControls();
+      }
     };
     el.addEventListener("change", handler);
   });
@@ -140,25 +160,24 @@ async function init() {
 
   // 导出收藏
   document.querySelector("#exportBtn").addEventListener("click", async () => {
-    const data = await chrome.storage.local.get(["laterOnItems", "laterOnProjects", "laterOnCovers", "laterOnOrder"]);
-    const payload = {
-      type: "lateron-backup",
-      version: 2,
-      exportedAt: Date.now(),
-      items: data.laterOnItems || [],
-      projects: data.laterOnProjects || [],
-      // 自定义封面本体不在 items 里；不导出它，恢复后 local:// 指针会全部变成坏图。
-      covers: data.laterOnCovers || {},
-      order: data.laterOnOrder || {}
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `lateron-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    // 给浏览器一次事件循环去接管下载，再释放 URL；同步释放在部分环境会取消下载。
-    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    if (dataOperationPending) return;
+    setDataOperationPending(true);
+    try {
+      const response = await chrome.runtime.sendMessage({ type: "EXPORT_BACKUP" });
+      if (!response?.ok || !Array.isArray(response.backup?.items)) throw new Error(response?.error || t("operationFailed"));
+      const payload = { ...response.backup, version: 3, readingPositions: response.backup.readingPositions || {} };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `lateron-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (error) {
+      await showDataError("exportFailTitle", error);
+    } finally {
+      setDataOperationPending(false);
+    }
   });
 
   // 导入收藏（按网址去重合并）
@@ -166,62 +185,150 @@ async function init() {
   document.querySelector("#importBtn").addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", async () => {
     const file = fileInput.files[0];
-    if (!file) return;
+    if (!file || dataOperationPending) return;
+    setDataOperationPending(true);
     try {
       const parsed = JSON.parse(await file.text());
       if (!parsed || !Array.isArray(parsed.items)) throw new Error(t("importBadFile"));
-      const existing = await chrome.storage.local.get(["laterOnItems", "laterOnProjects", "laterOnCovers", "laterOnOrder"]);
-      const byUrl = new Map((existing.laterOnItems || []).map((it) => [normalizeUrl(it.url), it]));
-      let skipped = 0;
-      for (const it of parsed.items) {
-        // 备份文件可以被手工修改，不能把任意协议塞进收藏链接。
-        if (!isImportableItem(it)) { skipped += 1; continue; }
-        const key = normalizeUrl(it.url);
-        if (!byUrl.has(key)) byUrl.set(key, it);
-      }
-      const mergedItems = [...byUrl.values()];
-      const projById = new Map((existing.laterOnProjects || []).map((p) => [p.id, p]));
-      (parsed.projects || []).forEach((p) => { if (!projById.has(p.id)) projById.set(p.id, p); });
-      await chrome.storage.local.set({
-        laterOnItems: mergedItems,
-        laterOnProjects: [...projById.values()],
-        laterOnCovers: { ...(existing.laterOnCovers || {}), ...(parsed.covers || {}) },
-        laterOnOrder: { ...(existing.laterOnOrder || {}), ...(parsed.order || {}) }
-      });
+      const response = await chrome.runtime.sendMessage({ type: "IMPORT_BACKUP", backup: parsed });
+      if (!response?.ok) throw new Error(response?.error || t("operationFailed"));
       await LaterOnDialog.alert({
         tone: "success",
         title: t("importDoneTitle"),
-        message: t("importDoneMsg", { n: mergedItems.length, skipped: skipped ? t("skippedCount", { n: skipped }) : "" })
+        message: t("importDoneMsg", { added: response.added || 0, duplicates: response.duplicates || 0, invalid: response.invalid || 0, total: response.total || 0 })
       });
     } catch (error) {
-      await LaterOnDialog.alert({
-        tone: "danger",
-        title: t("importFailTitle"),
-        message: String(error?.message || error)
-      });
+      await showDataError("importFailTitle", error);
     } finally {
       fileInput.value = "";
+      setDataOperationPending(false);
     }
   });
 
   // 清空所有收藏
   document.querySelector("#wipeBtn").addEventListener("click", async () => {
-    const confirmed = await LaterOnDialog.confirm({
-      tone: "danger",
-      title: t("wipeConfirmTitle"),
-      message: t("wipeConfirmMsg"),
-      confirmText: t("wipeConfirmBtn")
-    });
-    if (!confirmed) return;
-    await chrome.storage.local.remove(["laterOnCovers", "laterOnOrder", "laterOnCurrentItem", "laterOnReadingPositions"]);
-    await chrome.storage.local.set({ laterOnItems: [] });
-    try { localStorage.removeItem("laterOnPanelCache"); } catch { /* 清缓存失败不影响清空收藏 */ }
-    await LaterOnDialog.alert({
-      tone: "success",
-      title: t("wipeDoneTitle"),
-      message: t("wipeDoneMsg")
-    });
+    if (dataOperationPending) return;
+    setDataOperationPending(true);
+    try {
+      const confirmed = await LaterOnDialog.confirm({
+        tone: "danger",
+        title: t("wipeConfirmTitle"),
+        message: t("wipeConfirmMsg"),
+        confirmText: t("wipeConfirmBtn")
+      });
+      if (!confirmed) return;
+      const response = await chrome.runtime.sendMessage({ type: "CLEAR_ITEMS" });
+      if (!response?.ok) throw new Error(response?.error || t("operationFailed"));
+      try { localStorage.removeItem("laterOnPanelCache"); } catch {}
+      await renderTrash(response.trash);
+      await LaterOnDialog.alert({ tone: "success", title: t("wipeDoneTitle"), message: t("wipeDoneMsg") });
+    } catch (error) {
+      await showDataError("wipeFailTitle", error);
+    } finally {
+      setDataOperationPending(false);
+    }
   });
+
+  document.querySelector("#trashList")?.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-trash-id]");
+    if (button) await restoreTrashItem(button.dataset.trashId);
+  });
+  document.querySelector("#trashDetails")?.addEventListener("toggle", (event) => {
+    if (event.target.open) renderTrash().catch(() => setTrashStatus(t("trashLoadFailed")));
+  });
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === "local" && changes.laterOnTrash) {
+      renderTrash(changes.laterOnTrash.newValue || []).catch(() => setTrashStatus(t("trashLoadFailed")));
+    }
+  });
+  await renderTrash().catch(() => setTrashStatus(t("trashLoadFailed")));
+}
+
+function syncAutoCleanControls() {
+  const toggle = document.querySelector('[data-setting="autoCleanEnabled"]');
+  const days = document.querySelector('[data-setting="autoCleanDays"]');
+  if (toggle && days) days.disabled = !toggle.checked || toggle.disabled;
+}
+
+function setDataOperationPending(pending) {
+  dataOperationPending = pending;
+  for (const id of ["exportBtn", "importBtn", "importFile", "wipeBtn"]) {
+    const control = document.getElementById(id);
+    if (control) control.disabled = pending;
+  }
+}
+
+async function showDataError(title, error) {
+  await LaterOnDialog.alert({ tone: "danger", title: t(title), message: String(error?.message || error || t("operationFailed")) });
+}
+
+function setTrashStatus(message) {
+  const status = document.querySelector("#trashStatus");
+  if (status) status.textContent = message;
+}
+
+async function renderTrash(suppliedEntries) {
+  const list = document.querySelector("#trashList");
+  if (!list) return;
+  const generation = ++trashRenderGeneration;
+  const stored = Array.isArray(suppliedEntries) ? null : await chrome.storage.local.get("laterOnTrash");
+  if (generation !== trashRenderGeneration) return;
+  const now = Date.now();
+  const entries = (Array.isArray(suppliedEntries) ? suppliedEntries : stored?.laterOnTrash || [])
+    .filter((entry) => entry?.item?.id && Number(entry.deletedAt) + TRASH_RETENTION_MS > now)
+    .sort((left, right) => Number(right.deletedAt) - Number(left.deletedAt));
+  const count = document.querySelector("#trashCount");
+  if (count) count.textContent = t("trashCount", { n: entries.length });
+  list.replaceChildren();
+  if (!entries.length) {
+    const empty = document.createElement("p");
+    empty.className = "setting-note";
+    empty.textContent = t("trashEmpty");
+    list.append(empty);
+  }
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "trash-row";
+    const copy = document.createElement("div");
+    copy.className = "trash-copy";
+    const title = document.createElement("strong");
+    title.className = "trash-title";
+    title.textContent = entry.item.title || entry.item.url || t("itemFallback");
+    title.title = title.textContent;
+    const remaining = document.createElement("span");
+    remaining.className = "trash-remaining";
+    remaining.textContent = t("trashRemaining", { n: Math.min(30, Math.ceil((Number(entry.deletedAt) + TRASH_RETENTION_MS - now) / 86400000)) });
+    copy.append(title, remaining);
+    const restore = document.createElement("button");
+    restore.className = "setting-action";
+    restore.type = "button";
+    restore.dataset.trashId = entry.item.id;
+    restore.disabled = restoringIds.has(entry.item.id);
+    restore.textContent = t("trashRestore");
+    restore.setAttribute("aria-label", t("trashRestoreItem", { title: title.textContent }));
+    row.append(copy, restore);
+    list.append(row);
+  }
+}
+
+async function restoreTrashItem(id) {
+  if (!id || restoringIds.has(id)) return;
+  restoringIds.add(id);
+  const buttons = () => [...document.querySelectorAll("button[data-trash-id]")].filter((button) => button.dataset.trashId === id);
+  buttons().forEach((button) => { button.disabled = true; });
+  setTrashStatus("");
+  try {
+    const response = await chrome.runtime.sendMessage({ type: "RESTORE_TRASH_ITEM", id });
+    if (!response?.ok) throw new Error(response?.error || t("operationFailed"));
+    await renderTrash(response.trash);
+    setTrashStatus(t("trashRestored"));
+  } catch (error) {
+    setTrashStatus(t("trashRestoreFailed"));
+    await showDataError("trashRestoreFailed", error);
+  } finally {
+    restoringIds.delete(id);
+    buttons().forEach((button) => { button.disabled = false; });
+  }
 }
 
 // ── 快捷键自检 ──────────────────────────────────────────────
@@ -387,20 +494,6 @@ async function renderDiag() {
       const extra = diag.lastCoverTitle ? (isEn() ? ` (${diag.lastCoverTitle})` : `（${diag.lastCoverTitle}）`) : "";
       coverEl.textContent = [relativeTime(diag.lastCoverAt), t("coverLine", { title: titleLabel, cover: coverLabel }) + extra].join(" · ");
     }
-  }
-}
-
-function normalizeUrl(url) {
-  return globalThis.LaterOnUrl.normalize(url);
-}
-
-function isImportableItem(item) {
-  if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id) return false;
-  try {
-    const url = new URL(item.url);
-    return url.protocol === "http:" || url.protocol === "https:";
-  } catch {
-    return false;
   }
 }
 

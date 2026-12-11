@@ -7,6 +7,13 @@
   const normalizeUrl = globalThis.LaterOnUrl.normalize;
   let writeQueue = Promise.resolve();
 
+  function queuePositionWrite(task) {
+    if (typeof globalThis.LaterOnQueueItemWrite === "function") return globalThis.LaterOnQueueItemWrite(task);
+    const pending = writeQueue.then(task);
+    writeQueue = pending.catch(() => {});
+    return pending;
+  }
+
   const isWebUrl = (url) => /^https?:\/\//i.test(String(url || ""));
 
   async function setupTab(tabId, suppliedTab) {
@@ -40,8 +47,9 @@
   }
 
   function savePosition(itemId, rawY) {
-    const y = Math.max(0, Math.round(Number(rawY) || 0));
-    writeQueue = writeQueue.catch(() => {}).then(async () => {
+    if (typeof itemId !== "string" || !itemId || !Number.isFinite(Number(rawY))) return Promise.resolve(false);
+    const y = Math.max(0, Math.round(Number(rawY)));
+    return queuePositionWrite(async () => {
       const stored = await chrome.storage.local.get([ITEMS_KEY, POSITIONS_KEY]);
       if (!(stored[ITEMS_KEY] || []).some((item) => item.id === itemId)) return false;
       const positions = { ...(stored[POSITIONS_KEY] || {}) };
@@ -50,17 +58,18 @@
       await chrome.storage.local.set({ [POSITIONS_KEY]: positions });
       return true;
     });
-    return writeQueue;
   }
 
-  async function cleanOrphanedPositions(items) {
-    const known = new Set((items || []).map((item) => item.id));
-    const stored = await chrome.storage.local.get(POSITIONS_KEY);
-    const positions = stored[POSITIONS_KEY] || {};
-    const next = Object.fromEntries(Object.entries(positions).filter(([id]) => known.has(id)));
-    if (Object.keys(next).length !== Object.keys(positions).length) {
-      await chrome.storage.local.set({ [POSITIONS_KEY]: next });
-    }
+  function cleanOrphanedPositions() {
+    return queuePositionWrite(async () => {
+      const stored = await chrome.storage.local.get([ITEMS_KEY, POSITIONS_KEY]);
+      const known = new Set((stored[ITEMS_KEY] || []).map((item) => item.id));
+      const positions = stored[POSITIONS_KEY] || {};
+      const next = Object.fromEntries(Object.entries(positions).filter(([id]) => known.has(id)));
+      if (Object.keys(next).length !== Object.keys(positions).length) {
+        await chrome.storage.local.set({ [POSITIONS_KEY]: next });
+      }
+    });
   }
 
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -73,7 +82,7 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
     if (changes[ITEMS_KEY]) {
-      cleanOrphanedPositions(changes[ITEMS_KEY].newValue || []).catch(() => {});
+      cleanOrphanedPositions().catch(() => {});
       setupActiveTab().catch(() => {});
     }
     if (changes[SETTINGS_KEY]) setupActiveTab().catch(() => {});

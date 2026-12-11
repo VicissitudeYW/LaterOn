@@ -9,6 +9,7 @@
     askFolderOnBatch: true,    // 一键收藏所有标签前，先弹窗选项目
     askFolderOnSingle: true,   // 收藏当前这一篇前，默认先弹窗选项目
     askFolderOnSingleOptIn: false, // 主动设置标记：兼容旧键名，true 时尊重用户开关选择
+    autoCleanEnabled: true,
     autoCleanDays: 30          // 标为已读后多少天自动清除（30–180 天）
     ,language: "zh-CN"         // zh-CN | en
   };
@@ -36,16 +37,10 @@
     return resolveSettings(result[KEY] || {});
   }
 
-  function set(patch) {
-    return get().then((current) =>
-      chrome.storage.local.set({
-        [KEY]: {
-          ...current,
-          ...patch,
-          ...(Object.prototype.hasOwnProperty.call(patch, "askFolderOnSingle") ? { askFolderOnSingleOptIn: true } : {})
-        }
-      })
-    );
+  async function set(patch) {
+    const response = await chrome.runtime.sendMessage({ type: "UPDATE_SETTINGS", patch });
+    if (!response?.ok) throw new Error(response?.error || "Settings write failed");
+    return response.settings;
   }
 
   function watch(callback) {

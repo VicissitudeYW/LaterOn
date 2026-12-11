@@ -80,7 +80,7 @@ const toast = document.querySelector("#toast");
 const tr = (key, vars) => {
   if (window.LaterOnI18n?.t) return window.LaterOnI18n.t(key, vars);
   const fallback = {
-    deleteProject: "删除项目", deleteProjectTitle: "删除项目「{name}」？", deleteProjectItems: "项目及其中的 {n} 篇网页将一起删除，删除后无法恢复。", deleteEmptyProject: "这个项目里还没有网页，删除后无法恢复。", projectDeletedWithItems: "已删除项目「{name}」及其中的 {n} 篇网页", projectDeleted: "已删除项目「{name}」",
+    deleteProject: "删除项目", deleteProjectTitle: "删除项目「{name}」？", deleteProjectItems: "项目会被删除，其中的 {n} 篇网页移入回收站，可在设置中保留 30 天并恢复。", deleteEmptyProject: "这个空项目会被删除。", projectDeletedWithItems: "已删除项目「{name}」及其中的 {n} 篇网页", projectDeleted: "已删除项目「{name}」",
     archive: "归档", archiveProject: "归档项目", restoreProject: "恢复项目", projectArchived: "项目及内容已归档，可在归档中恢复", projectRestored: "项目及内容已恢复",
     noInbox: "还没有要整理的", searchCount: "在全部网页里找到 {count} 篇 · {unfinished} 篇没看完",
     scopedCount: "{count} 篇网页 · {unfinished} 篇没看完", noMatches: "没有找到匹配的网页",
@@ -810,10 +810,7 @@ sortSelect.addEventListener("change", () => {
 });
 async function saveSortSetting() {
   try {
-    const stored = await chrome.storage.local.get(SETTINGS_KEY);
-    const settings = stored[SETTINGS_KEY] || {};
-    if (settings.defaultSort === sort) return;
-    await chrome.storage.local.set({ [SETTINGS_KEY]: { ...settings, defaultSort: sort } });
+    await window.LaterOnSettings.set({ defaultSort: sort });
   } catch { /* 存不下就算了，本次会话的排序照常用 */ }
 }
 document.addEventListener("keydown", (event) => {
@@ -2022,23 +2019,25 @@ async function deleteProject(id) {
     confirmText: tr("deleteProject")
   });
   if (!confirmed) return;
-  projects = projects.filter((entry) => entry.id !== id);
-  const deletedIds = new Set(items.filter((item) => item.projectId === id).map((item) => item.id));
-  items = items.filter((item) => !deletedIds.has(item.id));
-  covers = Object.fromEntries(Object.entries(covers).filter(([itemId]) => !deletedIds.has(itemId)));
-  orders = Object.fromEntries(Object.entries(orders)
-    .filter(([scope]) => scope !== id)
-    .map(([scope, ids]) => [scope, ids.filter((itemId) => !deletedIds.has(itemId))]));
-  const patch = { [PROJECTS_KEY]: projects, [STORAGE_KEY]: items, [COVERS_KEY]: covers, [ORDER_KEY]: orders };
-  if (deletedIds.has(currentItemId)) patch[CURRENT_ITEM_KEY] = null;
-  await chrome.storage.local.set(patch);
+  let result;
+  try {
+    result = await chrome.runtime.sendMessage({ type: "DELETE_PROJECT", id });
+    if (!result?.ok) throw new Error(result?.error || "Project delete failed");
+  } catch {
+    showToast(tr("operationFailed"));
+    return;
+  }
+  projects = result.projects;
+  items = normalizeItems(result.items);
+  covers = result.covers;
+  orders = result.orders;
   if (activeProject === id) {
     activeProject = "all";
     await chrome.storage.local.set({ [ACTIVE_PROJECT_KEY]: "all" });
   }
   renderProjects();
   render();
-  showToast(tr(affected ? "projectDeletedWithItems" : "projectDeleted", { name: project.name, n: affected }));
+  showToast(tr(result.affected ? "projectDeletedWithItems" : "projectDeleted", { name: project.name, n: result.affected }));
 }
 
 function openFolderMenu(projectId, x, y) {

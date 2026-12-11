@@ -5,6 +5,10 @@ const STORAGE_KEY = "laterOnItems";
 const PROJECTS_KEY = "laterOnProjects";
 const SETTINGS_KEY = "laterOnSettings";
 const CURRENT_ITEM_KEY = "laterOnCurrentItem";
+const POSITIONS_KEY = "laterOnReadingPositions";
+const TRASH_KEY = "laterOnTrash";
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const RESERVED_PROJECT_IDS = new Set(["all", "unfiled", "archive"]);
 // 后台保存只串行化读改写这一小段；网页抓取和提示不占用队列。
 // 每次提交都读取最新列表，避免批量抓取期间的单篇保存被旧快照覆盖。
 let itemWriteQueue = Promise.resolve();
@@ -13,13 +17,14 @@ function queueItemWrite(task) {
   itemWriteQueue = pending.catch(() => {});
   return pending;
 }
+globalThis.LaterOnQueueItemWrite = queueItemWrite;
 // 网页修改与删除共用添加/自动清理的队列，始终从最新存储按 id 修改。
 async function mutateItems({ operation, ids, patch = {} }) {
   if (!["delete", "update"].includes(operation) || !Array.isArray(ids) || ids.some(id => typeof id !== "string")) {
     throw new Error("Invalid item mutation");
   }
   return queueItemWrite(async () => {
-    const stored = await chrome.storage.local.get([STORAGE_KEY, COVERS_KEY, ORDER_KEY, CURRENT_ITEM_KEY]);
+    const stored = await chrome.storage.local.get([STORAGE_KEY, COVERS_KEY, ORDER_KEY, CURRENT_ITEM_KEY, POSITIONS_KEY, TRASH_KEY]);
     const original = stored[STORAGE_KEY] || [];
     const targets = new Set(ids);
     let affected = 0;
@@ -38,19 +43,255 @@ async function mutateItems({ operation, ids, patch = {} }) {
         }
         return { ...item, ...next };
       });
-    const nextCovers = { ...(stored[COVERS_KEY] || {}) };
-    const write = { [STORAGE_KEY]: nextItems };
-    if (operation === "delete") {
-      for (const id of targets) delete nextCovers[id];
-      write[COVERS_KEY] = nextCovers;
-      write[ORDER_KEY] = Object.fromEntries(Object.entries(stored[ORDER_KEY] || {}).map(
-        ([scope, list]) => [scope, Array.isArray(list) ? list.filter(id => !targets.has(id)) : list]
-      ));
-      if (targets.has(stored[CURRENT_ITEM_KEY])) write[CURRENT_ITEM_KEY] = null;
-    }
+    const write = operation === "delete" ? removalWrite(stored, targets) : { [STORAGE_KEY]: nextItems };
     // 一次提交网页、封面、顺序及当前阅读标记；失败时不返回成功结果。
     await chrome.storage.local.set(write);
-    return { ok: true, items: nextItems, covers: nextCovers, affected };
+    return { ok: true, items: write[STORAGE_KEY], covers: write[COVERS_KEY] || stored[COVERS_KEY] || {}, trash: write[TRASH_KEY] || stored[TRASH_KEY] || [], affected };
+  });
+}
+
+function retainedTrash(entries, now = Date.now()) {
+  return (Array.isArray(entries) ? entries : []).filter(entry => entry?.item?.id
+    && Number.isFinite(entry.deletedAt) && now - entry.deletedAt < TRASH_RETENTION_MS);
+}
+
+function removalWrite(stored, targets, now = Date.now()) {
+  const items = stored[STORAGE_KEY] || [];
+  const covers = { ...(stored[COVERS_KEY] || {}) };
+  const positions = { ...(stored[POSITIONS_KEY] || {}) };
+  const removed = items.filter(item => targets.has(item.id));
+  const entries = removed.map(item => ({
+    item: { ...item },
+    cover: covers[item.id] || (typeof item.image === "string" && item.image.startsWith("local://") ? covers[item.image.slice(8)] : "") || "",
+    position: Number.isFinite(positions[item.id]) && positions[item.id] >= 0 ? positions[item.id] : 0,
+    deletedAt: now
+  }));
+  for (const item of removed) {
+    delete covers[item.id];
+    delete positions[item.id];
+  }
+  const write = {
+    [STORAGE_KEY]: items.filter(item => !targets.has(item.id)),
+    [COVERS_KEY]: covers,
+    [POSITIONS_KEY]: positions,
+    [ORDER_KEY]: Object.fromEntries(Object.entries(stored[ORDER_KEY] || {}).map(
+      ([scope, list]) => [scope, Array.isArray(list) ? list.filter(id => !targets.has(id)) : list]
+    )),
+    [TRASH_KEY]: [...entries, ...retainedTrash(stored[TRASH_KEY], now).filter(entry => !targets.has(entry.item.id))]
+  };
+  if (targets.has(stored[CURRENT_ITEM_KEY])) write[CURRENT_ITEM_KEY] = null;
+  return write;
+}
+
+async function clearItems() {
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEY, COVERS_KEY, ORDER_KEY, CURRENT_ITEM_KEY, POSITIONS_KEY, TRASH_KEY]);
+    const ids = new Set((stored[STORAGE_KEY] || []).map(item => item.id));
+    const write = { ...removalWrite(stored, ids), [CURRENT_ITEM_KEY]: null };
+    await chrome.storage.local.set(write);
+    return { ok: true, items: [], covers: write[COVERS_KEY], trash: write[TRASH_KEY], affected: ids.size };
+  });
+}
+
+async function deleteProjectWithItems(id) {
+  if (!validProjectId(id)) throw new Error("Invalid project ID");
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEY, PROJECTS_KEY, COVERS_KEY, ORDER_KEY, CURRENT_ITEM_KEY, POSITIONS_KEY, TRASH_KEY]);
+    const ids = new Set((stored[STORAGE_KEY] || []).filter(item => item.projectId === id).map(item => item.id));
+    const write = removalWrite(stored, ids);
+    write[PROJECTS_KEY] = (stored[PROJECTS_KEY] || []).filter(project => project.id !== id);
+    delete write[ORDER_KEY][id];
+    await chrome.storage.local.set(write);
+    return { ok: true, items: write[STORAGE_KEY], covers: write[COVERS_KEY], projects: write[PROJECTS_KEY], orders: write[ORDER_KEY], trash: write[TRASH_KEY], affected: ids.size };
+  });
+}
+
+async function restoreTrashItem(id) {
+  if (!validRecordId(id)) throw new Error("Invalid item ID");
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEY, PROJECTS_KEY, COVERS_KEY, POSITIONS_KEY, TRASH_KEY]);
+    const trash = retainedTrash(stored[TRASH_KEY]);
+    const entry = trash.find(record => record.item.id === id);
+    if (!entry) throw new Error("This page is no longer in the recycle bin");
+    const items = stored[STORAGE_KEY] || [];
+    if (items.some(item => item.id === id || normalizeUrl(item.url) === normalizeUrl(entry.item.url))) {
+      throw new Error("This page is already in your library");
+    }
+    if (!validWebUrl(entry.item.url)) throw new Error("Invalid saved URL");
+    const projectIds = new Set((stored[PROJECTS_KEY] || []).map(project => project.id));
+    const item = { ...entry.item, projectId: projectIds.has(entry.item.projectId) ? entry.item.projectId : null };
+    if (isDoneItem(item)) item.doneAt = Date.now();
+    const covers = { ...(stored[COVERS_KEY] || {}) };
+    if (safeImage(entry.cover)) {
+      covers[id] = entry.cover;
+      item.image = `local://${id}`;
+    } else if (typeof item.image === "string" && item.image.startsWith("local://")) {
+      item.image = "";
+    }
+    const positions = { ...(stored[POSITIONS_KEY] || {}) };
+    if (Number.isFinite(entry.position) && entry.position >= 0) positions[id] = Math.round(entry.position);
+    const nextTrash = trash.filter(record => record.item.id !== id);
+    const nextItems = [item, ...items];
+    await chrome.storage.local.set({ [STORAGE_KEY]: nextItems, [COVERS_KEY]: covers, [POSITIONS_KEY]: positions, [TRASH_KEY]: nextTrash });
+    return { ok: true, items: nextItems, covers, trash: nextTrash, restored: item };
+  });
+}
+
+function validRecordId(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 200 && value.trim() === value
+    && !["__proto__", "prototype", "constructor"].includes(value);
+}
+
+function validProjectId(value) {
+  return validRecordId(value) && !RESERVED_PROJECT_IDS.has(value);
+}
+
+function validWebUrl(value) {
+  if (typeof value !== "string") return false;
+  try { return ["http:", "https:"].includes(new URL(value).protocol); }
+  catch { return false; }
+}
+
+function recordObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeImage(value) {
+  return typeof value === "string" && (validWebUrl(value) || /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|x-icon);base64,[A-Za-z0-9+/=\s]+$/i.test(value));
+}
+
+function finiteTimestamp(value) {
+  return value == null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
+async function importBackup(backup) {
+  if (!recordObject(backup) || !Array.isArray(backup.items)
+    || (backup.type !== undefined && backup.type !== "lateron-backup")
+    || (backup.version !== undefined && (!Number.isInteger(backup.version) || backup.version < 1 || backup.version > 3))
+    || (backup.projects !== undefined && !Array.isArray(backup.projects))
+    || ["covers", "order", "readingPositions"].some(key => backup[key] !== undefined && !recordObject(backup[key]))) {
+    throw new Error("Invalid LaterOn backup");
+  }
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEY, PROJECTS_KEY, COVERS_KEY, ORDER_KEY, POSITIONS_KEY, TRASH_KEY]);
+    const items = [...(stored[STORAGE_KEY] || [])];
+    const projects = [...(stored[PROJECTS_KEY] || [])];
+    const projectIds = new Set(projects.map(project => project.id));
+    const incomingProjectIds = new Set();
+    const importedProjects = new Map();
+    let invalid = 0;
+    for (const project of backup.projects || []) {
+      if (!recordObject(project) || !validProjectId(project.id) || typeof project.name !== "string" || !project.name.trim()
+        || !finiteTimestamp(project.createdAt) || incomingProjectIds.has(project.id)) {
+        invalid += 1;
+        continue;
+      }
+      incomingProjectIds.add(project.id);
+      if (projectIds.has(project.id)) continue;
+      const next = { id: project.id, name: project.name.trim().slice(0, 200), createdAt: project.createdAt ?? Date.now() };
+      if (project.archived === true) next.archived = true;
+      if (project.pinned === true) next.pinned = true;
+      if (typeof project.note === "string") next.note = project.note;
+      if (safeImage(project.cover)) next.cover = project.cover;
+      projects.push(next);
+      projectIds.add(next.id);
+      importedProjects.set(next.id, project);
+    }
+    const byId = new Map(items.map(item => [item.id, item]));
+    const recycledById = new Map(retainedTrash(stored[TRASH_KEY]).map(entry => [entry.item.id, entry.item]));
+    const byUrl = new Map(items.map(item => [normalizeUrl(item.url), item]));
+    const incomingIds = new Map();
+    const mappedIds = new Map();
+    const newIds = new Set();
+    const covers = { ...(stored[COVERS_KEY] || {}) };
+    const positions = { ...(stored[POSITIONS_KEY] || {}) };
+    let duplicates = 0;
+    for (const item of backup.items) {
+      if (!recordObject(item) || !validRecordId(item.id) || !validWebUrl(item.url)
+        || ["title", "description", "image", "favicon", "source"].some(key => item[key] !== undefined && typeof item[key] !== "string")
+        || !finiteTimestamp(item.savedAt) || !finiteTimestamp(item.doneAt)
+        || (item.status !== undefined && !["unread", "reading", "done"].includes(item.status))
+        || (item.projectId != null && item.projectId !== "" && !validRecordId(item.projectId))) {
+        invalid += 1;
+        continue;
+      }
+      const url = normalizeUrl(item.url);
+      if (recycledById.has(item.id) && normalizeUrl(recycledById.get(item.id).url) !== url) {
+        invalid += 1;
+        continue;
+      }
+      if (incomingIds.has(item.id)) {
+        if (incomingIds.get(item.id) === url) duplicates += 1;
+        else invalid += 1;
+        continue;
+      }
+      incomingIds.set(item.id, url);
+      if (byId.has(item.id) && normalizeUrl(byId.get(item.id).url) !== url) {
+        invalid += 1;
+        continue;
+      }
+      if (byUrl.has(url)) {
+        duplicates += 1;
+        mappedIds.set(item.id, byUrl.get(url).id);
+        continue;
+      }
+      const status = item.status || (item.read === true ? "done" : "unread");
+      const cover = backup.covers?.[item.id];
+      const next = {
+        id: item.id, url: item.url, title: item.title || item.url, description: item.description || "暂无摘要",
+        image: safeImage(cover) ? `local://${item.id}` : safeImage(item.image) ? item.image : "",
+        favicon: safeImage(item.favicon) ? item.favicon : "", source: item.source || safeHostname(item.url),
+        projectId: projectIds.has(item.projectId) ? item.projectId : null,
+        savedAt: item.savedAt ?? Date.now(), status, read: status === "done", doneAt: status === "done" ? item.doneAt ?? null : null
+      };
+      for (const key of ["titleEdited", "descriptionEdited", "imageEdited"]) if (item[key] === true) next[key] = true;
+      items.push(next);
+      byId.set(next.id, next);
+      byUrl.set(url, next);
+      mappedIds.set(item.id, next.id);
+      newIds.add(next.id);
+      if (safeImage(cover)) covers[next.id] = cover;
+    }
+    for (const [sourceId, position] of Object.entries(backup.readingPositions || {})) {
+      const id = mappedIds.get(sourceId);
+      if (id && !Object.hasOwn(positions, id) && Number.isFinite(position) && position >= 0) positions[id] = Math.round(position);
+    }
+    for (const project of projects) {
+      const original = importedProjects.get(project.id);
+      if (!Array.isArray(original?.coverPick)) continue;
+      project.coverPick = [...new Set(original.coverPick.map(id => mappedIds.get(id)).filter(id => id && byId.get(id)?.projectId === project.id))].slice(0, 3);
+    }
+    const orders = { ...(stored[ORDER_KEY] || {}) };
+    for (const [scope, ids] of Object.entries(backup.order || {})) {
+      if (!["all", "unfiled", "archive"].includes(scope) && !projectIds.has(scope)) continue;
+      if (!Array.isArray(ids)) continue;
+      const existing = Array.isArray(orders[scope]) ? orders[scope].filter(id => byId.has(id)) : [];
+      orders[scope] = [...new Set([...existing, ...ids.map(id => mappedIds.get(id)).filter(Boolean)])];
+    }
+    await chrome.storage.local.set({ [STORAGE_KEY]: items, [PROJECTS_KEY]: projects, [COVERS_KEY]: covers, [ORDER_KEY]: orders, [POSITIONS_KEY]: positions });
+    return { ok: true, added: newIds.size, duplicates, invalid, total: items.length };
+  });
+}
+
+async function exportBackup() {
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get([STORAGE_KEY, PROJECTS_KEY, COVERS_KEY, ORDER_KEY, POSITIONS_KEY]);
+    return { ok: true, backup: {
+      type: "lateron-backup", version: 3, exportedAt: Date.now(), items: stored[STORAGE_KEY] || [],
+      projects: stored[PROJECTS_KEY] || [], covers: stored[COVERS_KEY] || {}, order: stored[ORDER_KEY] || {}, readingPositions: stored[POSITIONS_KEY] || {}
+    } };
+  });
+}
+
+async function updateSettings(patch) {
+  if (!recordObject(patch) || Object.keys(patch).some((key) => key.length > 80)) throw new Error("Invalid settings patch");
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get(SETTINGS_KEY);
+    const current = recordObject(stored[SETTINGS_KEY]) ? stored[SETTINGS_KEY] : {};
+    const next = { ...current, ...patch };
+    if (Object.hasOwn(patch, "askFolderOnSingle")) next.askFolderOnSingleOptIn = true;
+    await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+    return { ok: true, settings: next };
   });
 }
 
@@ -328,29 +569,22 @@ async function purgeExpiredItems() {
 
 async function purgeExpiredItemsNow() {
   try {
-    const stored = await chrome.storage.local.get([STORAGE_KEY, ORDER_KEY, SETTINGS_KEY, COVERS_KEY]);
+    const stored = await chrome.storage.local.get([STORAGE_KEY, ORDER_KEY, SETTINGS_KEY, COVERS_KEY, CURRENT_ITEM_KEY, POSITIONS_KEY, TRASH_KEY]);
     const items = stored[STORAGE_KEY] || [];
+    const settings = stored[SETTINGS_KEY] || {};
     const days = normalizeCleanDays((stored[SETTINGS_KEY] || {}).autoCleanDays);
     const cutoff = Date.now() - days * DAY_MS;
     // 没有 doneAt 的（本版本之前就标成已读的老收藏）一律不动，避免升级后误删一片。
     const expiredIds = new Set(
-      items.filter((item) => isDoneItem(item) && Number(item.doneAt) > 0 && Number(item.doneAt) < cutoff)
+      items.filter((item) => settings.autoCleanEnabled !== false && isDoneItem(item) && Number(item.doneAt) > 0 && Number(item.doneAt) < cutoff)
         .map((item) => item.id)
     );
-    if (!expiredIds.size) return 0;
-    const kept = items.filter((item) => !expiredIds.has(item.id));
-    const orders = stored[ORDER_KEY] || {};
-    const nextOrders = {};
-    for (const [scope, list] of Object.entries(orders)) {
-      nextOrders[scope] = Array.isArray(list) ? list.filter((id) => !expiredIds.has(id)) : list;
+    if (!expiredIds.size) {
+      const trash = retainedTrash(stored[TRASH_KEY]);
+      if (trash.length !== (stored[TRASH_KEY] || []).length) await chrome.storage.local.set({ [TRASH_KEY]: trash });
+      return 0;
     }
-    // 过期收藏删掉了，它们自己上传的封面也要跟着删，别在存储里占地方。
-    const covers = stored[COVERS_KEY] || {};
-    const nextCovers = {};
-    for (const [id, data] of Object.entries(covers)) {
-      if (!expiredIds.has(id)) nextCovers[id] = data;
-    }
-    await chrome.storage.local.set({ [STORAGE_KEY]: kept, [ORDER_KEY]: nextOrders, [COVERS_KEY]: nextCovers });
+    await chrome.storage.local.set(removalWrite(stored, expiredIds));
     return expiredIds.size;
   } catch {
     return 0;
@@ -394,6 +628,20 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 ensureLegacyCleanup().catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  const dataOperations = {
+    RESTORE_TRASH_ITEM: () => restoreTrashItem(message.id),
+    IMPORT_BACKUP: () => importBackup(message.backup),
+    EXPORT_BACKUP: exportBackup,
+    CLEAR_ITEMS: clearItems,
+    DELETE_PROJECT: () => deleteProjectWithItems(message.id),
+    UPDATE_SETTINGS: () => updateSettings(message.patch)
+  };
+  if (Object.hasOwn(dataOperations, message?.type)) {
+    dataOperations[message.type]()
+      .then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message.type === "MUTATE_ITEMS") {
     mutateItems(message)
       .then(sendResponse)
@@ -1281,15 +1529,16 @@ async function createProject(name) {
   const clean = String(name || "").replace(/\s+/g, " ").trim().slice(0, 28);
   if (!clean) return { ok: false, error: (await usesEnglish()) ? "Project name can’t be empty" : "项目名称不能为空" };
 
-  const stored = await chrome.storage.local.get(PROJECTS_KEY);
-  const projects = stored[PROJECTS_KEY] || [];
-  // 同名项目不重复创建，直接选用已有那个，避免列表里出现两个「工作」。
-  const existing = projects.find((project) => project.name === clean && !project.archived);
-  if (existing) return { ok: true, project: existing, existed: true };
+  return queueItemWrite(async () => {
+    const stored = await chrome.storage.local.get(PROJECTS_KEY);
+    const projects = stored[PROJECTS_KEY] || [];
+    const existing = projects.find((project) => project.name === clean && !project.archived);
+    if (existing) return { ok: true, project: existing, existed: true };
 
-  const project = { id: crypto.randomUUID(), name: clean, createdAt: Date.now() };
-  await chrome.storage.local.set({ [PROJECTS_KEY]: [...projects, project] });
-  return { ok: true, project, existed: false };
+    const project = { id: crypto.randomUUID(), name: clean, createdAt: Date.now() };
+    await chrome.storage.local.set({ [PROJECTS_KEY]: [...projects, project] });
+    return { ok: true, project, existed: false };
+  });
 }
 
 // 体积较大的网页执行代码已移到 content-folder-picker.js，仅在实际使用时注入目标网页。
@@ -1676,16 +1925,18 @@ async function ensureLegacyCleanup() {
 // 一次性迁移清理：1.14.0 起不再保存网页正文，把旧版本可能残留的
 // contentHtml / wordCount / byline 字段从已有收藏上移除，释放本地空间。
 async function cleanupLegacyContent() {
-  const result = await chrome.storage.local.get(STORAGE_KEY);
-  const items = result[STORAGE_KEY] || [];
-  let changed = false;
-  const cleaned = items.map((item) => {
-    if (!("contentHtml" in item) && !("wordCount" in item) && !("byline" in item)) return item;
-    const { contentHtml: _contentHtml, wordCount: _wordCount, byline: _byline, ...rest } = item;
-    changed = true;
-    return rest;
+  return queueItemWrite(async () => {
+    const result = await chrome.storage.local.get(STORAGE_KEY);
+    const items = result[STORAGE_KEY] || [];
+    let changed = false;
+    const cleaned = items.map((item) => {
+      if (!("contentHtml" in item) && !("wordCount" in item) && !("byline" in item)) return item;
+      const { contentHtml: _contentHtml, wordCount: _wordCount, byline: _byline, ...rest } = item;
+      changed = true;
+      return rest;
+    });
+    if (changed) await chrome.storage.local.set({ [STORAGE_KEY]: cleaned });
   });
-  if (changed) await chrome.storage.local.set({ [STORAGE_KEY]: cleaned });
 }
 
 function safeHostname(url) {
