@@ -23,12 +23,13 @@
       const host = parsed.host.toLowerCase().replace(/^www\./, "");
       const path = parsed.pathname.replace(/\/+$/, "") || "/";
       const keep = [...parsed.searchParams.entries()]
-        .filter(([key]) => !/^(utm_|fbclid|gclid|mc_|ref|spm|igshid)/i.test(key))
+        .filter(([key]) => !/^(?:utm_.+|fbclid|gclid|mc_cid|mc_eid|spm|igshid)$/i.test(key))
         .sort(([a], [b]) => a.localeCompare(b));
       const search = keep.length
         ? "?" + keep.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&")
         : "";
-      return `${parsed.protocol}//${host}${path}${search}`;
+      const route = /^#(?:\/|!)/.test(parsed.hash) ? parsed.hash : "";
+      return `${parsed.protocol}//${host}${path}${search}${route}`;
     } catch {
       return String(url || "").trim().toLowerCase();
     }

@@ -1,10 +1,18 @@
 # Active Tasks
 
-- （无未完成切片）
+- [x] 1. 修正网址去重：保留 hash 路由和业务参数，统一导入判重。
+- [ ] 2. 隔离保存批次：跨标签页确认与取消校验独立批次及来源。（当前锁定）
+- [ ] 3. 完善数据保护：可关闭自动清理、短期回收站、串行导入和阅读位置备份。
+- [ ] 4. 统一侧栏与收藏库的搜索、排序和无结果提示。
+- [ ] 5. 按完整筛选结果全选，避免异步渲染漏选。
+- [ ] 6. 补齐项目图板和菜单的键盘导航、焦点恢复及筛选状态。
+- [ ] 7. 优化闲置开销：按需注入与事件处理，移除无关唤醒和扫描，验证千条规模。
 
 # 历史决策与踩坑索引（L1 指针，格式：`[日期] 主题 -> commit <短哈希> | 文件:行`）
 
 > 本仓库主线（`main`）与隔离工作区 `codex/single-save-project-picker` 各自有提交；下面注明来源，行号仅作提示。
+
+- [2026-12-11] 去重保留文章身份并统一导入 -> commit b67ad05 | url-utils.js:26
 
 - [2026-11-25] 接入 agent-coding：项目规则 + 任务记忆 -> commit 285c362 | AGENTS.md
 - [2026-11-25] Bug：分组视图卡片显示所属分组（不再恒显"等待整理"）-> commit 87fb393（隔离分支）／主干 f00e375 | library.js
@@ -13,6 +21,8 @@
 - [2026-11-25] Bug：收藏库页面字体未继承（`extension_fonts.css` 直接设 body）-> commit 69dc394（隔离分支）| library.css
 
 # 经验与交接（Agent 自主维护）
+
+- **2026-12-11 去重切片**：保留 `#/`、`#!` 路由及 referenceId/ref 等参数，导入统一用 LaterOnUrl；既有用例及新增身份检查、语法/manifest 检查和独立审查通过。普通段落锚点仍忽略，未宣称浏览器验收。
 
 - **MV3 结构**：`manifest.json` 用 Manifest V3；`background.js` = service worker、`sidepanel.html` = side panel、`settings.html` = options。
 - **语言**：默认 `zh_CN`，含 `_locales/zh_CN` 与 `_locales/en`。

@@ -391,17 +391,7 @@ async function renderDiag() {
 }
 
 function normalizeUrl(url) {
-  try {
-    const u = new URL(url);
-    u.hash = "";
-    for (const param of ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"]) {
-      u.searchParams.delete(param);
-    }
-    u.host = u.host.replace(/^www\./, "");
-    return u.toString().replace(/\/$/, "");
-  } catch {
-    return url;
-  }
+  return globalThis.LaterOnUrl.normalize(url);
 }
 
 function isImportableItem(item) {
