@@ -55,6 +55,8 @@ let drag = null;
 let dragHomeFrame = null;   // 原位置留下的那个空虚线框（绝对定位浮层，不占格子）
 let selectMode = false;
 const selectedIds = new Set();
+let visibleItems = [];
+let visibleItemIds = new Set();
 let renamingId = null;        // 正在改名的项目 id（null = 当前没有在改名）
 let renameDraft = "";         // 改名输入框里的内容，重渲染时不会丢
 let renameFocusPending = false;
@@ -855,9 +857,6 @@ function scopeOrder(scopedItems) {
 }
 
 function render() {
-  for (const id of selectedIds) {
-    if (!items.some((entry) => entry.id === id)) selectedIds.delete(id);
-  }
   syncViewUI();
   if (isBoardView()) { renderBoards(); return; }
   renderCardsView();
@@ -869,6 +868,10 @@ function renderCardsView() {
     activeProject, query, filter, sort, orders,
     archivedIds: new Set(projects.filter((project) => project.archived).map((project) => project.id))
   });
+  visibleItems = visible;
+  visibleItemIds = new Set(visible.map((item) => item.id));
+  for (const id of selectedIds) if (!visibleItemIds.has(id)) selectedIds.delete(id);
+  updateSelectionUI();
   // 计数要说清是「在哪找的」：搜索时报命中数，并写明是在全部收藏里找的
   // ——否则人在某个项目里会以为顶上那个数字还是这个项目的。
   countText.textContent = query
@@ -876,9 +879,8 @@ function renderCardsView() {
     : tr("scopedCount", { count: scopedItems.length, unfinished: scopedItems.filter((item) => item.status !== "done").length });
 
   // 增量更新：只增删/重排发生变化的卡片，保留已有 DOM（不丢滚动、不重建监听）。
-  const visibleIds = new Set(visible.map((item) => item.id));
   for (const [id, card] of cardMap) {
-    if (!visibleIds.has(id)) { card.remove(); cardMap.delete(id); }
+    if (!visibleItemIds.has(id)) { card.remove(); cardMap.delete(id); }
   }
   const token = ++libraryRenderToken;
   renderCards(visible, 0, token);
@@ -948,6 +950,9 @@ function boardGroups() {
 }
 
 function renderBoards() {
+  libraryRenderToken += 1;
+  visibleItems = [];
+  visibleItemIds.clear();
   for (const [, card] of cardMap) card.remove();
   cardMap.clear();
   grid.replaceChildren();
@@ -2338,6 +2343,7 @@ document.addEventListener("pointerdown", (event) => {
 }, true);
 
 function toggleSelect(id, card, force) {
+  if (!visibleItemIds.has(id)) return;
   const willSelect = force !== undefined ? force : !selectedIds.has(id);
   if (willSelect) selectedIds.add(id); else selectedIds.delete(id);
   card.classList.toggle("selected", willSelect);
@@ -2351,7 +2357,10 @@ function updateSelectionUI() {
   const countEl = document.querySelector("#bulkCount");
   if (countEl) countEl.textContent = tr("selectCount", { count });
   const allBtn = document.querySelector("#bulkSelectAll");
-  if (allBtn) allBtn.textContent = count > 0 && count >= grid.children.length ? tr("deselectAll") : tr("selectAll");
+  if (allBtn) {
+    allBtn.textContent = visibleItemIds.size > 0 && count === visibleItemIds.size ? tr("deselectAll") : tr("selectAll");
+    allBtn.disabled = visibleItemIds.size === 0;
+  }
 }
 
 async function bulkUpdate(patch) {
@@ -2359,9 +2368,9 @@ async function bulkUpdate(patch) {
   if (await commitItemMutation("update", new Set(selectedIds), patch)) finishBulk();
 }
 
-async function bulkMove(projectId) {
-  if (!selectedIds.size) return;
-  const result = await commitItemMutation("update", new Set(selectedIds), { projectId });
+async function bulkMove(projectId, ids = new Set(selectedIds)) {
+  if (!ids.size) return;
+  const result = await commitItemMutation("update", ids, { projectId });
   if (result) finishBulk();
   return result;
 }
@@ -2370,9 +2379,10 @@ function openBulkProjectPicker() {
   if (!selectedIds.size || typeof window.openFolderPicker !== "function") return;
   const anchor = document.querySelector("#bulkProject");
   if (!anchor) return;
-  const count = selectedIds.size;
+  const ids = new Set(selectedIds);
+  const count = ids.size;
   const selectedProjects = new Set(
-    items.filter((item) => selectedIds.has(item.id)).map((item) => item.projectId || "")
+    items.filter((item) => ids.has(item.id)).map((item) => item.projectId || "")
   );
   window.openFolderPicker({
     anchor,
@@ -2383,7 +2393,7 @@ function openBulkProjectPicker() {
     titleText: tr("bulkMoveTitle", { n: count }),
     onCreateProject: createProjectFromPicker,
     onPick: async (projectId, name) => {
-      const result = await bulkMove(projectId || null);
+      const result = await bulkMove(projectId || null, ids);
       if (!result) return;
       showToast(tr("bulkMoved", { n: result.affected, name: name || tr("inbox") }));
     }
@@ -2409,9 +2419,7 @@ async function bulkDelete() {
 }
 
 function selectedItemsInViewOrder() {
-  const byId = new Map(items.map((item) => [item.id, item]));
-  const orderedIds = [...grid.querySelectorAll(".card[data-id]")].map((card) => card.dataset.id);
-  return orderedIds.filter((id) => selectedIds.has(id)).map((id) => byId.get(id)).filter(Boolean);
+  return visibleItems.filter((item) => selectedIds.has(item.id));
 }
 
 async function bulkOpenInNewWindow() {
@@ -2437,11 +2445,15 @@ function finishBulk() {
 
 document.querySelector("#selectMode")?.addEventListener("click", () => setSelectMode(!selectMode));
 document.querySelector("#bulkSelectAll")?.addEventListener("click", () => {
-  const allSelected = selectedIds.size >= grid.children.length && grid.children.length > 0;
-  [...grid.children].forEach((card) => {
-    const item = items.find((entry) => entry.id === card.dataset.id);
-    if (item) toggleSelect(item.id, card, !allSelected);
-  });
+  const allSelected = visibleItemIds.size > 0 && selectedIds.size === visibleItemIds.size;
+  selectedIds.clear();
+  if (!allSelected) for (const id of visibleItemIds) selectedIds.add(id);
+  for (const [id, card] of cardMap) {
+    const selected = selectedIds.has(id);
+    card.classList.toggle("selected", selected);
+    const check = card.querySelector(".select-check");
+    if (check) check.checked = selected;
+  }
   updateSelectionUI();
 });
 document.querySelector("#bulkRead")?.addEventListener("click", () => bulkUpdate({ status: "done" }));
