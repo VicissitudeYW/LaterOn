@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
+    <title>LaterOn · 选择项目</title>
+    <style>
+      html, body { width: 100%; min-height: 100%; margin: 0; }
+      body {
+        display: grid;
+        min-height: 100vh;
+        place-items: center;
+        background: #f7f6f4;
+        color: #514d46;
+        font: 500 13px/1.5 "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      }
+      @media (prefers-color-scheme: dark) { body { background: #16161a; color: #aaa7a1; } }
+      #pickerStatus { max-width: 28rem; padding: 24px; text-align: center; }
+    </style>
+    <script src="picker-ui.js" defer></script>
+    <script src="picker-page.js" defer></script>
+  </head>
+  <body>
+    <p id="pickerStatus" role="status" aria-live="polite">正在打开项目选择器…</p>
+  </body>
+</html>

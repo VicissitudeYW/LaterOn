@@ -19,6 +19,7 @@
 - [2026-12-11] 完整结果全选及批量目标快照 -> commit edeff2c | library.js
 - [2026-12-11] 图板、菜单键盘导航及焦点恢复 -> commit 3eb9eea | menu-ui.js
 - [2026-12-12] 闲置与规模性能按需化 -> commit c6ca59c | reading-position-background.js
+- [2026-12-12] 保存选择器隐私与性能 -> commit f90165b | background.js
 
 - [2026-11-25] 接入 agent-coding：项目规则 + 任务记忆 -> commit 285c362 | AGENTS.md
 - [2026-11-25] Bug：分组视图卡片显示所属分组（不再恒显"等待整理"）-> commit 87fb393（隔离分支）／主干 f00e375 | library.js
@@ -36,6 +37,7 @@
 - **2026-12-11 键盘可达性切片**：图板改原生按钮，项目/条目菜单支持 ContextMenu/Shift+F10、方向键环绕、Home/End 与 Escape/Tab 回焦；修正图板重绘、创建项目和弹窗关闭后的焦点丢失。62 项 a11y jsdom、菜单 9 规则、board-view/card-menu/filter-sync/sidepanel-link-actions/dialog 回归以及 manifest/脚本/语法/diff 检查通过；原生 Tab/屏幕阅读器/拖拽真实 Chrome 验收未做。
 - **2026-12-12 闲置与规模性能切片**：阅读跟踪改为显式入口按需启动，后台不再常驻监听页面或轮询/扫描；维护使用单次 alarm，设置诊断按需刷新，图板分组与批量 CSS 缓存复用结果。1.65 秒 loading 注入仍能单次注入并确认 INIT；百标签公平性、闲置恢复和 1000/5000 条合成样本检查通过，manifest、19 个根 JS 语法及 diff 检查通过。普通浏览器地址栏、历史、书签和原生修饰键打开不启动跟踪；移除标签关闭监听后，未处理的保存批次 10 分钟后失效但不会立即物理清除，下次打开浮层时清除过期记录。四个调度 worker 不代表 Chrome API 在途并发最多四个。
 - **2026-12-12 闲置复核**：空白隔离 Chromium 156 中，后台约 30 秒休眠、开关 3 个无关 HTTP 标签未唤醒。25 秒浏览器进程 CPU 时间有／无扩展分别约 59／54 毫秒；单轮对照不等于零开销，也不代替日用浏览器验收。
+- **2026-12-12 保存选择器隐私与性能切片**：选择器迁移到扩展来源 `picker.html`，批次详情只由扩展页按 `batchId` 读取；确认/取消继续校验扩展来源、选择器标签和串行批次核销。项目计数与首张封面改为单遍索引，兼容自定义封面、`local://` 和旧图像格式；选择器标签关闭时按 session 索引即时清理批次。Manifest、19 个根 JS 语法、HTML 路径、diff 检查及隔离 Node 批次/重启/关闭模拟通过；独立审查通过，未做真实 Chrome 验收。
 
 - **MV3 结构**：`manifest.json` 用 Manifest V3；`background.js` = service worker、`sidepanel.html` = side panel、`settings.html` = options。
 - **语言**：默认 `zh_CN`，含 `_locales/zh_CN` 与 `_locales/en`。

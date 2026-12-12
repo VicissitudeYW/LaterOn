@@ -307,6 +307,7 @@ const COVERS_KEY = "laterOnCovers";
 // 「一键收藏」待处理的那一批标签页：临时存在 session 里（关掉浏览器就没了，不占磁盘）。
 const PENDING_KEY = "laterOnPendingBatch";
 const PENDING_TTL_MS = 10 * 60 * 1000;
+const PICKER_TAB_KEY = `${PENDING_KEY}_picker-tab`;
 let pendingWriteQueue = Promise.resolve();
 function queuePendingWrite(task) {
   const pending = pendingWriteQueue.then(task);
@@ -317,6 +318,30 @@ function queuePendingWrite(task) {
 function pendingKey(tabId) {
   return `${PENDING_KEY}:${tabId}`;
 }
+function pickerTabKey(tabId) {
+  return `${PICKER_TAB_KEY}:${tabId}`;
+}
+
+async function clearPendingPickerTab(tabId, expectedBatchId = null) {
+  const indexKey = pickerTabKey(tabId);
+  const indexed = await chrome.storage.session.get(indexKey);
+  const owner = indexed[indexKey];
+  if (!owner || !Number.isInteger(owner.sourceTabId) || typeof owner.batchId !== "string"
+    || (expectedBatchId && owner.batchId !== expectedBatchId)) return;
+  const key = pendingKey(owner.sourceTabId);
+  const stored = await chrome.storage.session.get(key);
+  if (stored[key]?.batchId === owner.batchId && stored[key]?.pickerTabId === tabId) {
+    await chrome.storage.session.remove([key, indexKey]);
+    return;
+  }
+  await chrome.storage.session.remove(indexKey);
+}
+
+chrome.tabs.onRemoved?.addListener(async (tabId) => {
+  try {
+    await queuePendingWrite(() => clearPendingPickerTab(tabId));
+  } catch {}
+});
 // 上次用过的项目：整窗添加的弹窗默认选中它，单篇添加默认「等待整理」。
 const LAST_PROJECT_KEY = "laterOnLastProjectId";
 
@@ -684,6 +709,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   // 「选择项目」窗口点了确认：先回执让它马上关闭，再在后台继续收藏。
   if (message.type === "CONFIRM_BATCH_SAVE") {
+    if (!isBatchPickerSender(sender, message.batchId)) {
+      sendResponse({ ok: false, error: "Invalid project picker" });
+      return false;
+    }
     let replied = false;
     const reply = (payload) => {
       if (replied) return;
@@ -693,6 +722,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch {
         // 窗口已经关掉时端口可能已断开，忽略即可。
       }
+      if (payload?.ok) chrome.tabs.remove(sender.tab.id).catch(() => {});
     };
     confirmBatchSave(message.projectId || null, message.batchId, sender.tab?.id, reply)
       .then((result) => reply(result && result.ok === false ? result : { ok: true }))
@@ -700,12 +730,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.type === "CANCEL_BATCH_SAVE") {
-    cancelPendingBatch(message.batchId, sender.tab?.id)
-      .then(sendResponse)
+    if (!isBatchPickerSender(sender, message.batchId)) {
+      sendResponse({ ok: false, error: "Invalid project picker" });
+      return false;
+    }
+    cancelPendingBatch(message.batchId, { pickerTabId: sender.tab.id })
+      .then((result) => {
+        sendResponse(result);
+        chrome.tabs.remove(sender.tab.id).catch(() => {});
+      })
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
-  // 网页里的选项目浮层点了「新建」：统一由后台写库，保证数据和收藏库一致。
+  if (message.type === "GET_BATCH_PICKER") {
+    getBatchPickerPayload(message.batchId, sender)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+    return true;
+  }
+  // 扩展来源的项目选择页「新建」统一由后台写库，保证数据和收藏库一致。
   if (message.type === "CREATE_PROJECT") {
     createProject(message.name)
       .then(sendResponse)
@@ -1216,6 +1259,7 @@ async function showPendingPicker(targets, source, activeTab, savedCount, remembe
         createdAt: generation,
         source,
         notifyTabId: tabId ?? null,
+        pickerTabId: null,
         projectId: last.id || "",
         savedCount,
         tabs: targets.map((tab) => ({
@@ -1232,29 +1276,19 @@ async function showPendingPicker(targets, source, activeTab, savedCount, remembe
   });
   if (pickerRunByTab.get(tabId) !== batchId) return replaced;
 
-  // 选择项目只允许使用网页内浮层，不再创建任何独立窗口。
-  // 首次注入可能正撞上页面跳转，短暂等一下再重试一次；共享 UI 会先移除旧宿主，
-  // 因此即使第一次稍后恢复，页面上最终也只会保留一个浮层。
-  const pickerPayload = { batchId, generation, tabs: targets, projectId: last.id, savedCount };
-  let shown = await showPickerOverlay(activeTab, pickerPayload);
-  if (!shown && activeTab?.id && isWebUrl(activeTab.url) && pickerRunByTab.get(activeTab.id) === batchId) {
-    await new Promise((resolve) => setTimeout(resolve, 180));
-    shown = await showPickerOverlay(activeTab, pickerPayload);
-  }
-  if (!shown) {
-    await cancelPendingBatch(batchId, tabId);
+  const opened = await openBatchPicker(activeTab, batchId);
+  if (!opened) {
+    await cancelPendingBatch(batchId, { notifyTabId: tabId });
     if (pickerRunByTab.get(tabId) !== batchId) return replaced;
     const en = await usesEnglish();
-    const message = isWebUrl(activeTab?.url)
-      ? (en ? "Couldn’t open the project picker. Wait for the page to finish loading and try again." : "没能打开项目选择框，请等页面加载完成后再试")
-      : (en ? "The project picker can’t open on this page. Switch to a regular web page and try again." : "当前页面不支持网页内选择框，请切到普通网页后再试");
+    const message = en ? "Couldn’t open the project picker. Try again." : "没能打开项目选择页，请重试";
     await recordDiag({
-      lastStage: "网页内选择框未打开",
+      lastStage: "项目选择页未打开",
       lastStageAt: Date.now(),
       lastError: message,
       lastErrorAt: Date.now()
     });
-    // 能注入提示时沿用收藏通知药丸；连提示也注入不了时才用工具栏角标示警。
+    // 能在原网页显示提示时沿用收藏通知药丸；否则用工具栏角标示警。
     const explained = activeTab?.id && isWebUrl(activeTab.url)
       ? await withTimeout(
           showPagePills(activeTab.id, [{ text: message, kind: "skip" }]).then(() => true),
@@ -1455,132 +1489,131 @@ async function runBatchSave({ tabs, source = "shortcut", notifyTabId = null, pro
   }
 }
 
-// ── 网页内的「选择项目」浮层 ──────────────────────────────
-// 在用户当前所在的网页里直接弹出一个居中浮层（不新开窗口），选好项目再开始收藏。
-// 内容全部放在 Shadow DOM 里，页面自身的 CSS 影响不到它，所以视觉可以和扩展界面
-// 完全保持一致（同一套圆角、阴影、渐变按钮、深色模式）。
-// 页面正在跳转、冻结或渲染进程短暂无响应时，executeScript 可能一直不返回。
-// 选项目浮层不能跟着无限等待：到点就交回 false，让调用方重试网页内浮层。
-const PICKER_INJECT_TIMEOUT_MS = 1600;
-const PICKER_VERIFY_TIMEOUT_MS = 700;
 const pickerRunByTab = new Map();
+function isBatchPickerSender(sender, batchId) {
+  if (typeof batchId !== "string" || !batchId || sender?.id !== chrome.runtime.id
+    || sender.frameId !== 0 || !Number.isInteger(sender.tab?.id)) return false;
+  return sender.url === chrome.runtime.getURL(`picker.html?batchId=${encodeURIComponent(batchId)}`);
+}
 
-async function showPickerOverlay(tab, payload) {
-  if (!tab?.id || !isWebUrl(tab.url)) return false;
-  if (pickerRunByTab.get(tab.id) !== payload.batchId) return false;
-  const runId = payload.generation;
+async function openBatchPicker(tab, batchId) {
+  if (!tab?.id || !batchId) return false;
   try {
+    const createProperties = {
+      url: chrome.runtime.getURL(`picker.html?batchId=${encodeURIComponent(batchId)}`),
+      active: true
+    };
+    if (Number.isInteger(tab.windowId)) createProperties.windowId = tab.windowId;
+    createProperties.openerTabId = tab.id;
+    const pickerTab = await chrome.tabs.create(createProperties);
+    if (!Number.isInteger(pickerTab?.id)) return false;
+    const bound = await queuePendingWrite(async () => {
+      const key = pendingKey(tab.id);
+      const stored = await chrome.storage.session.get(key);
+      const pending = stored[key];
+      if (!pending || pending.batchId !== batchId
+        || (pending.pickerTabId != null && pending.pickerTabId !== pickerTab.id)) return false;
+      await chrome.storage.session.set({
+        [key]: { ...pending, pickerTabId: pickerTab.id },
+        [pickerTabKey(pickerTab.id)]: { sourceTabId: tab.id, batchId }
+      });
+      return true;
+    });
+    if (bound) {
+      try {
+        await chrome.tabs.get(pickerTab.id);
+        return true;
+      } catch {
+        await queuePendingWrite(() => clearPendingPickerTab(pickerTab.id, batchId)).catch(() => {});
+      }
+    }
+    await chrome.tabs.remove(pickerTab.id).catch(() => {});
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function getBatchPickerPayload(batchId, sender) {
+  if (!isBatchPickerSender(sender, batchId)) return { ok: false, error: "Invalid project picker" };
+  return queuePendingWrite(async () => {
+    const session = await chrome.storage.session.get(null);
+    const entry = Object.entries(session).find(([key, value]) => key.startsWith(`${PENDING_KEY}:`) && value?.batchId === batchId);
+    if (!entry) return { ok: false, error: "This save request is no longer available" };
+    const [key, pending] = entry;
+    if (!pending.tabs?.length || Date.now() - (pending.createdAt || 0) > PENDING_TTL_MS) {
+      const keys = [key];
+      if (Number.isInteger(pending.pickerTabId)) keys.push(pickerTabKey(pending.pickerTabId));
+      await chrome.storage.session.remove(keys);
+      return { ok: false, error: "This save request has expired" };
+    }
+    if (pending.pickerTabId != null && pending.pickerTabId !== sender.tab.id) {
+      return { ok: false, error: "This project picker is already open elsewhere" };
+    }
+    if (pending.pickerTabId == null) {
+      await chrome.storage.session.set({
+        [key]: { ...pending, pickerTabId: sender.tab.id },
+        [pickerTabKey(sender.tab.id)]: { sourceTabId: pending.notifyTabId, batchId }
+      });
+    } else {
+      const indexKey = pickerTabKey(sender.tab.id);
+      const index = await chrome.storage.session.get(indexKey);
+      if (index[indexKey]?.batchId !== batchId || index[indexKey]?.sourceTabId !== pending.notifyTabId) {
+        await chrome.storage.session.set({
+          [indexKey]: { sourceTabId: pending.notifyTabId, batchId }
+        });
+      }
+    }
     const stored = await chrome.storage.local.get([PROJECTS_KEY, STORAGE_KEY, SETTINGS_KEY, COVERS_KEY]);
     const projects = stored[PROJECTS_KEY] || [];
     const items = stored[STORAGE_KEY] || [];
     const settings = stored[SETTINGS_KEY] || {};
     const covers = stored[COVERS_KEY] || {};
 
-    // 每个项目下已有多少篇：给用户一个参考。
-    const counts = new Map();
-    let unfiled = 0;
+    const projectStats = new Map();
     for (const item of items) {
-      if (item.projectId) counts.set(item.projectId, (counts.get(item.projectId) || 0) + 1);
-      else unfiled += 1;
-    }
-    // 项目的封面：优先用用户「编辑项目」时上传的自定义封面（data URL，离线也能显示），
-    // 没有才取该项目里第一篇「有图」的收藏。浮层里每行左侧就显示这张缩略图——
-    // 和全屏左侧栏项目行是同一套逻辑（library.js 的 projectCoverFor），两处永远一致。
-    const coverFor = (projectId) => {
-      const project = projects.find((p) => p.id === projectId);
-      if (project?.cover) return project.cover;
-      const inProject = items.filter((it) => (it.projectId || "") === projectId);
-      for (const it of inProject) {
-        // 条目上存的是 local://<id> 指针，真正的图在 covers 里；老数据可能还是 data: / 远程 URL。
-        if (it.id && covers[it.id]) return covers[it.id];
-        const image = typeof it.image === "string" ? it.image : "";
-        if (image.startsWith("local://")) {
-          const data = covers[image.slice(8)];
-          if (data) return data;
-        } else if (image) {
-          return image;
-        }
+      const projectId = item.projectId || "";
+      let stats = projectStats.get(projectId);
+      if (!stats) {
+        stats = { count: 0, cover: null };
+        projectStats.set(projectId, stats);
       }
-      return null;
-    };
+      stats.count += 1;
+      if (stats.cover) continue;
+
+      const image = typeof item.image === "string" ? item.image : "";
+      stats.cover = (item.id && covers[item.id])
+        || (image.startsWith("local://") ? covers[image.slice(8)] : image)
+        || null;
+    }
+    const firstProjectById = new Map();
+    for (const project of projects) {
+      if (!firstProjectById.has(project.id)) firstProjectById.set(project.id, project);
+    }
+    const coverFor = (projectId) => firstProjectById.get(projectId)?.cover || projectStats.get(projectId)?.cover || null;
     const folders = [
-      { id: "", name: settings.language === "en" ? "Inbox" : "等待整理", count: unfiled, cover: coverFor("") },
-      ...projects.filter((project) => !project.archived).map((project) => ({ id: project.id, name: project.name, count: counts.get(project.id) || 0, cover: coverFor(project.id) }))
+      { id: "", name: settings.language === "en" ? "Inbox" : "等待整理", count: projectStats.get("")?.count || 0, cover: coverFor("") },
+      ...projects.filter((project) => !project.archived).map((project) => ({ id: project.id, name: project.name, count: (project.id && projectStats.get(project.id)?.count) || 0, cover: coverFor(project.id) }))
     ];
 
     // 使用入口指定的默认项目；不存在时退回「等待整理」。
-    let selected = payload?.projectId || "";
+    let selected = pending.projectId || "";
     if (selected && !folders.some((folder) => folder.id === selected)) selected = "";
 
     const pickerPayload = {
-      batchId: payload.batchId,
+      batchId,
       theme: settings.theme || "light",
       language: settings.language === "en" ? "en" : "zh-CN",
       selected,
-      savedCount: payload?.savedCount || 0,
+      savedCount: pending.savedCount || 0,
       folders,
-      pages: (payload?.tabs || []).map((entry) => ({ title: entry.title || entry.url, url: entry.url }))
+      pages: pending.tabs.map((entry) => ({ title: entry.title || entry.url, url: entry.url }))
     };
-    if (pickerRunByTab.get(tab.id) !== payload.batchId) return false;
-    // files 注入不能直接带 args：先把很小的配置放进一个一次性 JSON 节点，
-    // 再执行真正的 UI 文件。用 DOM 传递比依赖两次注入共享全局变量更稳。
-    // 配置节点和 UI 文件可以并行注入：content-folder-picker.js 会监听配置就绪事件，
-    // 即使两条注入的先后顺序不同，也能在两者都到位后立即打开浮层。
-    const [payloadInjected, uiInjected] = await Promise.all([
-      withTimeout(
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: (value, id) => {
-            const previous = Number(globalThis.__laterOnPickerRunId || 0);
-            if (previous > id) return;
-            globalThis.__laterOnPickerRunId = id;
-            const nodeId = "lateron-picker-payload-data";
-            document.getElementById(nodeId)?.remove();
-            const node = document.createElement("script");
-            node.id = nodeId;
-            node.type = "application/json";
-            node.textContent = JSON.stringify(value);
-            document.documentElement.appendChild(node);
-            document.dispatchEvent(new CustomEvent("lateron-picker-payload-ready"));
-          },
-          args: [pickerPayload, runId]
-        }),
-        PICKER_INJECT_TIMEOUT_MS,
-        null
-      ),
-      withTimeout(
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          // picker-ui.js 先注入（提供 window.openFolderPicker），content-folder-picker.js 再调用它。
-          files: ["picker-ui.js", "content-folder-picker.js"]
-        }),
-        PICKER_INJECT_TIMEOUT_MS,
-        null
-      )
-    ]);
-    if (!Array.isArray(uiInjected)) return false;
-    if (!Array.isArray(payloadInjected)) return false;
-    if (pickerRunByTab.get(tab.id) !== payload.batchId) return false;
-
-    // executeScript 成功只代表文件执行完，不代表浮层一定留在页面上。
-    // 页面恰好导航、DOM 被站点重建、共享 UI 初始化失败时，主动确认宿主确实存在；
-    // 看不到就返回 false，由调用方再尝试一次同一种网页内浮层。
-    const verified = await withTimeout(
-      chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: () => !!document.getElementById("lateron-folder-picker")?.shadowRoot
-      }),
-      PICKER_VERIFY_TIMEOUT_MS,
-      null
-    );
-    return Array.isArray(verified) && verified.some((entry) => entry?.result === true);
-  } catch {
-    // 页面受保护 / 权限不足 / 标签已关闭：返回失败，不创建其它形态的选择窗口。
-    return false;
-  }
+    return { ok: true, payload: pickerPayload };
+  });
 }
 
-// 新建项目（浮层和收藏库共用同一份数据，形状保持一致）。
+// 新建项目（扩展项目选择页和收藏库共用同一份数据，形状保持一致）。
 async function createProject(name) {
   const clean = String(name || "").replace(/\s+/g, " ").trim().slice(0, 28);
   if (!clean) return { ok: false, error: (await usesEnglish()) ? "Project name can’t be empty" : "项目名称不能为空" };
@@ -1597,25 +1630,28 @@ async function createProject(name) {
   });
 }
 
-// 体积较大的网页执行代码已移到 content-folder-picker.js，仅在实际使用时注入目标网页。
-
 // 取出「等待选择项目」的那一批标签页，并记录用户选的项目。
 // 返回 null 表示没有待处理的批次（重复点击 / 已过期）。
-async function takePendingBatch(batchId, tabId) {
-  if (typeof batchId !== "string" || !batchId || !Number.isInteger(tabId)) return null;
+async function takePendingBatch(batchId, owner) {
+  if (typeof batchId !== "string" || !batchId || !owner) return null;
   return queuePendingWrite(async () => {
-    const key = pendingKey(tabId);
-    const stored = await chrome.storage.session.get(key);
-    const pending = stored[key];
-    if (!pending || pending.batchId !== batchId || pending.notifyTabId !== tabId) return null;
-    await chrome.storage.session.remove(key);
+    const stored = await chrome.storage.session.get(null);
+    const entry = Object.entries(stored).find(([key, value]) => key.startsWith(`${PENDING_KEY}:`) && value?.batchId === batchId);
+    if (!entry) return null;
+    const [key, pending] = entry;
+    const isPickerOwner = Number.isInteger(owner.pickerTabId) && pending.pickerTabId === owner.pickerTabId;
+    const isRequestOwner = Number.isInteger(owner.notifyTabId) && pending.notifyTabId === owner.notifyTabId && pending.pickerTabId == null;
+    if (!isPickerOwner && !isRequestOwner) return null;
+    const keys = [key];
+    if (Number.isInteger(pending.pickerTabId)) keys.push(pickerTabKey(pending.pickerTabId));
+    await chrome.storage.session.remove(keys);
     if (!pending.tabs?.length || Date.now() - (pending.createdAt || 0) > PENDING_TTL_MS) return null;
     return pending;
   });
 }
 
-async function claimPendingBatch(projectId, batchId, tabId) {
-  const pending = await takePendingBatch(batchId, tabId);
+async function claimPendingBatch(projectId, batchId, pickerTabId) {
+  const pending = await takePendingBatch(batchId, { pickerTabId });
   if (!pending) return null;
 
   // 用户选的项目在这段时间里可能被删掉了（浮层最长会停留 10 分钟），
@@ -1634,15 +1670,15 @@ async function claimPendingBatch(projectId, batchId, tabId) {
   };
 }
 
-async function cancelPendingBatch(batchId, tabId) {
-  const had = !!(await takePendingBatch(batchId, tabId));
+async function cancelPendingBatch(batchId, owner) {
+  const had = !!(await takePendingBatch(batchId, owner));
   if (had) await recordDiag({ lastStage: "已取消（没有添加任何页面）", lastResultAt: Date.now() });
   return { ok: true, cancelled: had };
 }
 
 // 确认收藏：先回执（好让选项目的小窗口立刻关闭），再在后台继续一篇一篇地收藏。
-async function confirmBatchSave(projectId, batchId, tabId, onAccepted) {
-  const claimed = await claimPendingBatch(projectId, batchId, tabId);
+async function confirmBatchSave(projectId, batchId, pickerTabId, onAccepted) {
+  const claimed = await claimPendingBatch(projectId, batchId, pickerTabId);
   if (!claimed) return { ok: false, error: (await usesEnglish()) ? "This batch has already been processed" : "这一批标签页已经处理过了" };
   if (typeof onAccepted === "function") onAccepted({ ok: true, tabCount: claimed.tabs.length });
   return runBatchSave(claimed);
