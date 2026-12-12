@@ -19,7 +19,7 @@
 - [2026-12-11] 完整结果全选及批量目标快照 -> commit edeff2c | library.js
 - [2026-12-11] 图板、菜单键盘导航及焦点恢复 -> commit 3eb9eea | menu-ui.js
 - [2026-12-12] 闲置与规模性能按需化 -> commit c6ca59c | reading-position-background.js
-- [2026-12-12] 保存选择器隐私与性能 -> commit f90165b | background.js
+- [2026-12-12] 保存选择器隐私与性能 -> commit 3966244 | background.js
 
 - [2026-11-25] 接入 agent-coding：项目规则 + 任务记忆 -> commit 285c362 | AGENTS.md
 - [2026-11-25] Bug：分组视图卡片显示所属分组（不再恒显"等待整理"）-> commit 87fb393（隔离分支）／主干 f00e375 | library.js
